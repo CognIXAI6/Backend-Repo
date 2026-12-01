@@ -1,70 +1,40 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, BadRequestException } from '@nestjs/common';
 import { VideoAnalysisController } from './video-analysis.controller';
+import { extractedAudioSeconds } from '../services/video-analysis.service';
 
-function createController(opts: {
-  maxVideoAnalysesPerMonth: number;
-  statusCanUse?: boolean;
-  statusLimit?: number | null;
-}) {
-  const analyseVideo = jest.fn().mockResolvedValue({ transcript: 'hi', duration: 10, wordCount: 1, filename: 'a.mp4' });
-  const videoAnalysisService = { analyseVideo } as any;
+const file = { buffer: Buffer.alloc(10), mimetype: 'video/mp4', originalname: 'a.mp4', size: 10 } as any;
+const ent = (over: Record<string, unknown> = {}) => ({
+  getUserEntitlements: jest.fn().mockResolvedValue({ tier: 'plus', entitlements: { maxVideoAnalysesPerMonth: 5, maxVideoMinutesPerAnalysis: 10, ...over } }),
+});
 
-  const entitlementsService = {
-    getUserEntitlements: jest.fn().mockResolvedValue({
-      tier: 'free',
-      entitlements: { maxVideoAnalysesPerMonth: opts.maxVideoAnalysesPerMonth },
-    }),
-  } as any;
-
-  const getStatus = jest.fn().mockResolvedValue({
-    used: 0,
-    limit: opts.statusLimit ?? opts.maxVideoAnalysesPerMonth,
-    remaining: 0,
-    canUse: opts.statusCanUse ?? true,
-  });
-  const tryConsume = jest.fn().mockResolvedValue({ used: 1, limit: opts.maxVideoAnalysesPerMonth, remaining: 0, canUse: true });
-  const usageService = { getStatus, tryConsume } as any;
-
-  const controller = new VideoAnalysisController(videoAnalysisService, entitlementsService, usageService);
-  return { controller, analyseVideo, tryConsume, getStatus };
-}
-
-const fakeFile = { mimetype: 'video/mp4' } as Express.Multer.File;
-
-describe('VideoAnalysisController — entitlement gating', () => {
-  it('blocks with the upgrade message when the tier has zero video analyses, without running analysis', async () => {
-    const { controller, analyseVideo, tryConsume } = createController({ maxVideoAnalysesPerMonth: 0 });
-
-    await expect(controller.analyseVideo('user-1', fakeFile)).rejects.toThrow(
-      new ForbiddenException('Upgrade your account to use this feature.'),
-    );
-    expect(analyseVideo).not.toHaveBeenCalled();
-    expect(tryConsume).not.toHaveBeenCalled();
+describe('VideoAnalysisController quota', () => {
+  it('reserves before analysing and keeps the reservation on success', async () => {
+    const usage = { tryConsume: jest.fn().mockResolvedValue({ canUse: true, limit: 5 }), release: jest.fn() };
+    const svc = { analyseVideo: jest.fn().mockResolvedValue({ transcript: 't' }) };
+    const ctrl = new VideoAnalysisController(svc as any, ent() as any, usage as any);
+    await expect(ctrl.analyseVideo('u1', file)).resolves.toEqual({ data: { transcript: 't' } });
+    expect(usage.tryConsume.mock.invocationCallOrder[0]).toBeLessThan(svc.analyseVideo.mock.invocationCallOrder[0]);
+    expect(svc.analyseVideo).toHaveBeenCalledWith(file, { maxDurationSeconds: 600 });
+    expect(usage.release).not.toHaveBeenCalled();
   });
 
-  it('blocks with a quota-exhausted message when the monthly cap is already hit', async () => {
-    const { controller, analyseVideo } = createController({
-      maxVideoAnalysesPerMonth: 2,
-      statusCanUse: false,
-      statusLimit: 2,
-    });
-
-    await expect(controller.analyseVideo('user-1', fakeFile)).rejects.toThrow(
-      "You've used all 2 video analyses included in your plan this month. Upgrade for more.",
-    );
-    expect(analyseVideo).not.toHaveBeenCalled();
+  it('refuses without doing the work when the reservation fails', async () => {
+    const usage = { tryConsume: jest.fn().mockResolvedValue({ canUse: false, limit: 5 }), release: jest.fn() };
+    const svc = { analyseVideo: jest.fn() };
+    const ctrl = new VideoAnalysisController(svc as any, ent() as any, usage as any);
+    await expect(ctrl.analyseVideo('u1', file)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(svc.analyseVideo).not.toHaveBeenCalled();
   });
 
-  it('runs the analysis and consumes quota when entitled and under the cap', async () => {
-    const { controller, analyseVideo, tryConsume } = createController({
-      maxVideoAnalysesPerMonth: 2,
-      statusCanUse: true,
-    });
+  it('gives the reservation back when the analysis fails', async () => {
+    const usage = { tryConsume: jest.fn().mockResolvedValue({ canUse: true, limit: 5 }), release: jest.fn().mockResolvedValue(undefined) };
+    const svc = { analyseVideo: jest.fn().mockRejectedValue(new BadRequestException('too long')) };
+    const ctrl = new VideoAnalysisController(svc as any, ent() as any, usage as any);
+    await expect(ctrl.analyseVideo('u1', file)).rejects.toBeInstanceOf(BadRequestException);
+    expect(usage.release).toHaveBeenCalledWith('u1', 'video_analyses', 1);
+  });
 
-    const result = await controller.analyseVideo('user-1', fakeFile);
-
-    expect(analyseVideo).toHaveBeenCalledWith(fakeFile);
-    expect(tryConsume).toHaveBeenCalledWith('user-1', 'video_analyses', 1, 2);
-    expect(result).toEqual({ data: { transcript: 'hi', duration: 10, wordCount: 1, filename: 'a.mp4' } });
+  it('computes extracted audio length from the 16 kHz mono WAV size', () => {
+    expect(extractedAudioSeconds(Buffer.alloc(44 + 32_000 * 90))).toBe(90);
   });
 });

@@ -100,6 +100,15 @@ export class UsageService {
     return this.statusFromRow(updated ?? {}, kind, limit);
   }
 
+  /** Gives back usage reserved with tryConsume for work that then failed. Never goes below 0. */
+  async release(userId: string, kind: UsageKind, amount: number): Promise<void> {
+    if (amount <= 0) return;
+    const column = COLUMN_BY_KIND[kind];
+    await this.knex('usage_counters')
+      .where({ user_id: userId, period_start: this.currentPeriodStart() })
+      .update({ [column]: this.knex.raw(`GREATEST(0, ${column} - ?)`, [amount]), updated_at: new Date() });
+  }
+
   async tryConsume(
     userId: string,
     kind: UsageKind,
