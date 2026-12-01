@@ -126,7 +126,7 @@ d('summary email outcome (real Postgres)', () => {
         noop, noop, noop,
         { generateSummaryReport: jest.fn().mockResolvedValue({ docId, downloadUrl: 'https://example.com/d' }), buildSummaryReportPdfBuffer: jest.fn().mockResolvedValue(Buffer.from('pdf')) } as any,
         { sendToUser: jest.fn().mockResolvedValue(undefined) } as any, noop,
-        { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined) } as any, noop,
+        { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined), recordUsage: jest.fn().mockResolvedValue(undefined) } as any, noop,
       );
       const session: any = {
         userId, isGuest: false, conversationId: cid, traceId: 'trace-se', cachedOwnerName: 'Tolu', otherSpeakerName: null, isMultiSpeaker: false,

@@ -123,4 +123,32 @@ describe('UsageService', () => {
       expect(calls.every((c) => !c.methodCalls.update)).toBe(true);
     });
   });
+
+  describe('recordUsage', () => {
+    it('counts the full amount even when it goes past the cap, and reports exhausted', async () => {
+      const { fakeKnex, calls } = createFakeKnex([
+        undefined,
+        { voice_seconds_used: 1740 },
+        [{ voice_seconds_used: 1740 + 7200 }],
+      ]);
+      const service = new UsageService(fakeKnex);
+
+      const result = await service.recordUsage('user-1', 'voice_seconds', 7200, 1800);
+
+      expect(result).toEqual({ used: 8940, limit: 1800, remaining: 0, canUse: false });
+      expect(calls[2].methodCalls.andWhere).toBeUndefined();
+      expect((calls[2].methodCalls.update[0] as any).voice_seconds_used).toEqual({
+        __raw: 'voice_seconds_used + ?',
+        bindings: [7200],
+      });
+    });
+
+    it('does not write when amount <= 0', async () => {
+      const { fakeKnex, calls } = createFakeKnex([undefined, { voice_seconds_used: 10 }]);
+      const service = new UsageService(fakeKnex);
+      const result = await service.recordUsage('user-1', 'voice_seconds', 0, 1800);
+      expect(result.used).toBe(10);
+      expect(calls.some((c) => c.methodCalls.update)).toBe(false);
+    });
+  });
 });

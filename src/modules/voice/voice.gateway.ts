@@ -64,6 +64,16 @@ import { buildUnclearFallback, buildDocumentReadyFallback } from './constants/fa
 
 type RealtimeMode = 'single' | 'dual_speaker' | 'multiple_speaker';
 
+/**
+ * The plan mode a requested session mode is billed and gated as. Mobile's Listener mode
+ * (solo recording, no speakers) is a single-speaker session; it used to be compared
+ * against allowedVoiceModes as 'listener', which no plan lists, so it was refused for everyone.
+ */
+export function planModeFor(mode: unknown): RealtimeMode {
+  if (mode === 'dual_speaker' || mode === 'multiple_speaker') return mode;
+  return 'single';
+}
+
 interface ClientAudioFormatHint {
   mimeType?: string;
   encoding?: string;
@@ -232,6 +242,10 @@ interface ActiveSession {
   // ── Idle timeout ─────────────────────────────────────────────────────────
   idleTimeoutHandle: ReturnType<typeof setTimeout> | null;
 
+  // ── Voice allowance (mid-session cap) ────────────────────────────────────
+  /** Warning + hard-stop timers for the plan's remaining voice minutes (or the guest cap). */
+  voiceCapTimers?: Array<ReturnType<typeof setTimeout>>;
+
   // ── Stream-aware audio sequencing ────────────────────────────────────────
   /**
    * Stable UUID for this recording session — used to scope segment corrections.
@@ -289,10 +303,26 @@ const UNATTRIBUTED_SPEAKER_LABEL = 'Unknown speaker';
 
 /** Upper bound Stop waits for an AI turn that is already being processed. */
 const IN_FLIGHT_TURN_WAIT_MS = 20_000;
+
+/** How often the gateway looks for summaries still owed (lost to a restart, or failed). */
+export const SUMMARY_SWEEP_INTERVAL_MS = 60_000;
+/** An owed summary is only swept once it is older than the live paths' own windows (90s disconnect grace). */
+export const SUMMARY_SWEEP_MIN_AGE_MS = 2 * 60_000;
+/** Automatic summary attempts per request before the summary is left failed for the user to retry. */
+export const SUMMARY_MAX_ATTEMPTS = 3;
+/** Failure reasons a retry cannot fix. */
+const NON_RETRYABLE_SUMMARY_REASONS = new Set(['context_too_large']);
+
+/** How long before the voice allowance runs out the client is warned. */
+export const VOICE_CAP_WARNING_SECONDS = 120;
+/** Longest single recording a guest (not signed in) may stream. */
+export const GUEST_MAX_SESSION_SECONDS = 10 * 60;
+/** Voice modes a guest may use: the same as the Free plan. */
+const GUEST_ALLOWED_VOICE_MODES: readonly RealtimeMode[] = ['single'];
 type SummaryFailureReason = 'context_too_large' | 'generation_timeout' | 'generation_error';
 const SUMMARY_FAILURE_MESSAGES: Record<SummaryFailureReason, string> = {
   context_too_large: 'This conversation is too long to summarise automatically.',
-  generation_timeout: 'Summary generation took too long. It will be retried the next time you stop this conversation.',
+  generation_timeout: 'Summary generation took too long. We will retry it automatically in a few minutes.',
   generation_error: "We couldn't generate your conversation summary.",
 };
 
@@ -626,6 +656,83 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       `lifecycle event=gateway_boot serverBootId=${this.bootId} pid=${process.pid} startedAt=${new Date(this.bootedAt).toISOString()}` +
       (Number.isFinite(restarts) ? ` pm2Restarts=${restarts}` : ''),
     );
+    // Finish summaries owed from before this boot, then keep checking. Timers are unref'd
+    // so they never hold the process open, and are skipped once shutdown starts.
+    const sweep = () => void this.sweepOwedSummaries().catch((err) =>
+      this.logger.error(`summary sweep failed: ${describeError(err)}`),
+    );
+    this.summarySweepTimer = setInterval(sweep, SUMMARY_SWEEP_INTERVAL_MS);
+    (this.summarySweepTimer as { unref?: () => void }).unref?.();
+    const first = setTimeout(sweep, 30_000);
+    (first as { unref?: () => void }).unref?.();
+  }
+
+  private summarySweepTimer: ReturnType<typeof setInterval> | null = null;
+  private summarySweepRunning = false;
+
+  /**
+   * Finishes summaries recorded as owed in the database that no live path is handling:
+   * runs lost to a restart (the 90s disconnect timer and in-flight runs live in memory),
+   * and failed runs worth retrying. Bounded per request by SUMMARY_MAX_ATTEMPTS.
+   */
+  async sweepOwedSummaries(): Promise<number> {
+    if (this.shuttingDown || this.summarySweepRunning) return 0;
+    this.summarySweepRunning = true;
+    let ran = 0;
+    try {
+      const owed = await this.conversationService.findOwedSummaries(
+        new Date(Date.now() - SUMMARY_SWEEP_MIN_AGE_MS),
+        SUMMARY_MAX_ATTEMPTS,
+        5,
+      );
+      const live = new Set([...this.sessions.values()].map((x) => x.conversationId));
+      for (const row of owed) {
+        if (this.shuttingDown) break;
+        if (live.has(row.id) || this.pendingDisconnectSummaries.has(row.id) || this.summariesInFlight.has(row.id)) continue;
+        if (!(await this.conversationService.takeSummaryAttempt(row.id, row.user_id, row.summary_attempts))) continue;
+        ran++;
+        this.logger.log(`lifecycle event=summary_sweep conversation=${row.id} attempt=${row.summary_attempts + 1}`);
+        try {
+          await this.regenerateSummaryForConversation(row.id, row.user_id);
+        } catch (err) {
+          this.logger.warn(`summary sweep run failed for ${row.id}: ${describeError(err)}`);
+        }
+        await this.settleSummaryRequest(row.id, row.user_id, { lastAttempt: row.summary_attempts + 1 >= SUMMARY_MAX_ATTEMPTS });
+      }
+    } finally {
+      this.summarySweepRunning = false;
+    }
+    return ran;
+  }
+
+  /**
+   * Clears the owed marker once the summary is final: ready, skipped, failed for a reason a
+   * retry cannot fix, or failed on the last automatic attempt. A 'pending' or retryable
+   * failure stays owed so the sweep picks it up.
+   */
+  private async settleSummaryRequest(conversationId: string, userId: string, opts: { lastAttempt?: boolean } = {}): Promise<void> {
+    try {
+      const conv = (await this.conversationService.getConversation(conversationId, userId)) as Record<string, any> | null;
+      const status = conv?.summary_status;
+      const reason = conv?.summary_skip_reason ?? null;
+      const final =
+        status === 'ready' ||
+        status === 'skipped' ||
+        status === 'not_started' ||
+        (status === 'failed' && (opts.lastAttempt || NON_RETRYABLE_SUMMARY_REASONS.has(reason)));
+      if (final) await this.conversationService.clearSummaryRequest(conversationId, userId);
+    } catch (err) {
+      this.logger.warn(`Could not settle summary request for ${conversationId}: ${describeError(err)}`);
+    }
+  }
+
+  /** Durable record that this conversation is owed a summary; never blocks or throws. */
+  private async markSummaryOwed(session: ActiveSession): Promise<void> {
+    try {
+      await this.conversationService.requestSummary(session.conversationId, session.userId);
+    } catch (err) {
+      this.logger.warn(`Could not record summary request (trace=${session.traceId}): ${describeError(err)}`);
+    }
   }
 
   private restartNotice() {
@@ -662,6 +769,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
    */
   async beforeApplicationShutdown(signal?: string): Promise<void> {
     this.shuttingDown = true;
+    if (this.summarySweepTimer) clearInterval(this.summarySweepTimer);
     const sessionCount = this.sessions.size;
     const mem = process.memoryUsage();
     // Always logged (even with no sessions) so a restart caused by memory pressure (PM2 max_memory_restart)
@@ -750,6 +858,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     if (session) this.logLifecycle(session, 'session_terminal', { reason: 'client_disconnect' satisfies SessionTerminalReason, drainComplete: drain.complete });
 
     if (session && !session.isGuest) {
+      await this.markSummaryOwed(session);
       this.scheduleDisconnectSummary(client, session, drain.complete);
       // Unexpected drop: close this socket's timing session as interrupted
       // (partial). A reconnect re-registers the same logical id and resumes it.
@@ -782,6 +891,60 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     if (!timer) return;
     clearTimeout(timer);
     this.pendingDisconnectSummaries.delete(conversationId);
+  }
+
+  // ─── voice allowance ────────────────────────────────────────────────────────
+
+  /**
+   * The monthly voice allowance used to be checked only at session start, so a session
+   * opened with one minute left could stream for hours. Arm a warning shortly before the
+   * remaining allowance runs out and a hard stop when it does. The stop goes through the
+   * normal session:end path, so final turns are drained and the summary still generates.
+   */
+  private scheduleVoiceCap(client: Socket, session: ActiveSession, budgetSeconds: number | null): void {
+    this.clearVoiceCap(session);
+    if (budgetSeconds === null) return;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const warnInSeconds = budgetSeconds - VOICE_CAP_WARNING_SECONDS;
+    if (warnInSeconds > 0) {
+      timers.push(setTimeout(() => {
+        if (this.sessions.get(client.id) !== session) return;
+        client.emit('entitlement:warning', {
+          reason: session.isGuest ? 'guest_voice_limit_soon' : 'voice_minutes_low',
+          remainingSeconds: VOICE_CAP_WARNING_SECONDS,
+          message: session.isGuest
+            ? 'Guest recordings stop in 2 minutes. Sign up to keep recording.'
+            : 'You have 2 voice minutes left this month. Recording will stop when they run out.',
+        });
+      }, warnInSeconds * 1000));
+    }
+    timers.push(setTimeout(() => {
+      void this.stopForVoiceCap(client, session).catch((err) =>
+        this.logger.error(`voice cap stop failed (trace=${session.traceId}): ${describeError(err)}`),
+      );
+    }, Math.max(0, budgetSeconds) * 1000));
+    for (const t of timers) (t as { unref?: () => void }).unref?.();
+    session.voiceCapTimers = timers;
+  }
+
+  private clearVoiceCap(session: ActiveSession): void {
+    for (const t of session.voiceCapTimers ?? []) clearTimeout(t);
+    session.voiceCapTimers = [];
+  }
+
+  private async stopForVoiceCap(client: Socket, session: ActiveSession): Promise<void> {
+    if (this.sessions.get(client.id) !== session) return;
+    this.logLifecycle(session, 'voice_cap_reached', { isGuest: session.isGuest });
+    // Blocked first so the client stops capturing immediately; then the normal end path.
+    this.emitEntitlementBlocked(
+      client,
+      session.isGuest ? 'guest_voice_limit' : 'voice_minutes_exhausted',
+      session.isGuest
+        ? 'Guest recordings are limited to 10 minutes. Sign up to keep recording.'
+        : "You've used all the voice minutes included in your plan this month. Your summary is still being prepared. Upgrade for more.",
+      { midSession: true, ...(session.entitlements ? { limitMinutes: session.entitlements.maxVoiceMinutesPerMonth } : {}) },
+    );
+    await this.handleSessionEnd(client);
   }
 
   // ─── session:start ──────────────────────────────────────────────────────────
@@ -870,6 +1033,15 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
         return;
       }
 
+      // Guests get what the Free plan gets. Without this, a signed-out user could open
+      // diarised dual/multi speaker sessions that signed-in Free users are refused.
+      // Checked before any lookup or provider connection so the refusal is immediate.
+      const requestedMode = planModeFor(payload.mode);
+      if (isGuest && !GUEST_ALLOWED_VOICE_MODES.includes(requestedMode)) {
+        this.emitEntitlementBlocked(client, 'mode_not_permitted', 'Sign up to use multi-speaker recording.', { mode: requestedMode, guest: true });
+        return;
+      }
+
       // ── Load user data once ───────────────────────────────────────────────
       let cachedAiMemory: string | null = null;
       let cachedVoiceSpeakerId: string | null = null;
@@ -955,11 +1127,15 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       // off mid-sentence — consistent with the ledger's fair-use framing.
       let tier: PlanType | undefined;
       let entitlements: PlanEntitlements | undefined;
+      /** Seconds of streaming left before this session must stop; null = no cap. */
+      let voiceBudgetSeconds: number | null = null;
+
+      if (isGuest) voiceBudgetSeconds = GUEST_MAX_SESSION_SECONDS;
 
       if (!isGuest) {
         ({ tier, entitlements } = await this.entitlementsService.getUserEntitlements(userId));
 
-        if (!entitlements.allowedVoiceModes.includes(mode)) {
+        if (!entitlements.allowedVoiceModes.includes(planModeFor(mode))) {
           // Checked here, before the Deepgram connect below, so a blocked
           // user gets this immediately instead of the mic UI sitting open
           // waiting on a "ready" event that will never arrive.
@@ -987,6 +1163,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
             );
             return;
           }
+          voiceBudgetSeconds = Math.max(0, entitlements.maxVoiceMinutesPerMonth * 60 - voiceStatus.used);
         }
       }
 
@@ -1232,6 +1409,8 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
           rosterSpeakers: speakerRoster.map((e) => ({ speakerId: e.speakerId, displayName: e.displayName, role: e.role })),
         } : {}),
       });
+
+      this.scheduleVoiceCap(client, session, voiceBudgetSeconds);
 
       // After ready, never before it: session start must not wait on a usage lookup.
       void this.emitDocumentQuotaIfBlocked(client, session, 'session_start').catch((err) =>
@@ -2074,6 +2253,9 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
   @SubscribeMessage('session:end')
   async handleSessionEnd(@ConnectedSocket() client: Socket): Promise<void> {
     const session = this.sessions.get(client.id);
+    // Recorded before the drain: if this process dies at any point from here on, the
+    // gateway sweep still produces the summary.
+    if (session && !session.isGuest) await this.markSummaryOwed(session);
 
     // Stop ordering: wait for the turn that is running, process the final text
     // queued behind it, and wait for that too — all before cleanupSession clears the
@@ -2105,7 +2287,15 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     this.cleanupSession(client.id);
     client.emit(
       'session:ended',
-      session ? { reason: 'explicit_end' satisfies SessionTerminalReason, drainComplete: drain.complete, correlation: endCorrelation } : undefined,
+      session
+        ? {
+          reason: 'explicit_end' satisfies SessionTerminalReason,
+          drainComplete: drain.complete,
+          correlation: endCorrelation,
+          // Clients show "Preparing your summary" straight away instead of waiting for a poll.
+          summaryRequested: !session.isGuest,
+        }
+        : undefined,
     );
   }
 
@@ -2395,10 +2585,12 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       await this.conversationService
         .setSummaryStatus(session.conversationId, session.userId, 'failed', { skipReason: 'final_turns_incomplete' })
         .catch((err) => this.logger.error('Failed to mark summary incomplete:', err));
+      // Left owed: once the slow turns have persisted, the sweep generates the summary.
       return;
     }
     this.saveSessionMemory(session).catch((err) => this.logger.error('Memory save failed:', err));
     await this.autoGenerateConversationSummary(client, session);
+    await this.settleSummaryRequest(session.conversationId, session.userId);
   }
 
   /**
@@ -3458,7 +3650,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
               }
               if (webSearchCalls > 0) {
                 this.usageService
-                  .tryConsume(session.userId, 'web_searches', webSearchCalls, session.entitlements.maxWebSearchesPerMonth)
+                  .recordUsage(session.userId, 'web_searches', webSearchCalls, session.entitlements.maxWebSearchesPerMonth)
                   .catch((err) => this.logger.error(`Failed to record web search usage (trace=${session.traceId}): ${describeError(err)}`));
               }
             }
@@ -5053,6 +5245,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       clearTimeout(session.idleTimeoutHandle);
       session.idleTimeoutHandle = null;
     }
+    this.clearVoiceCap(session);
 
     session.audioBuffer = [];
     session.audioBufferBytes = 0;
@@ -5074,8 +5267,11 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       const elapsedSeconds = Math.round((Date.now() - session.startedAt) / 1000);
       const maxMinutes = session.entitlements.maxVoiceMinutesPerMonth;
       if (elapsedSeconds > 0) {
-        this.usageService
-          .tryConsume(session.userId, 'voice_seconds', elapsedSeconds, maxMinutes !== null ? maxMinutes * 60 : null)
+        // recordUsage, not tryConsume: these seconds were already streamed, so they must be
+        // counted in full even past the cap (tryConsume dropped the whole amount in that case).
+        // Promise.resolve().then: a synchronous throw from the usage service must never break cleanup.
+        Promise.resolve()
+          .then(() => this.usageService.recordUsage(session.userId, 'voice_seconds', elapsedSeconds, maxMinutes !== null ? maxMinutes * 60 : null))
           .catch((err) => this.logger.error(`Failed to record voice usage (trace=${session.traceId}): ${describeError(err)}`));
       }
     }

@@ -13,6 +13,7 @@ import {
   HttpCode,
   HttpStatus,
   BadRequestException,
+  ForbiddenException,
   ParseUUIDPipe,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -22,6 +23,16 @@ import { WebCrawlService } from '@/modules/resources/web-crawl.service';
 import { ResourcesService } from '@/modules/resources/resources.service';
 import { UploadService, UploadFolder } from '@/modules/upload/upload.service';
 import { JwtAuthGuard, CurrentUser } from '@/common';
+import { EntitlementsService } from '@/modules/entitlements/entitlements.service';
+import { UsageService } from '@/modules/entitlements/usage.service';
+import { buildDocumentQuota } from '@/modules/entitlements/document-quota';
+
+/**
+ * Matches the gateway's SUMMARY_SWEEP_MIN_AGE_MS: a retry is recorded as already that old,
+ * so the gateway's next sweep (within a minute) picks it up instead of waiting out the window
+ * meant for live recordings.
+ */
+const SUMMARY_RETRY_BACKDATE_MS = 2 * 60_000 + 1_000;
 
 const CONVERSATION_DOC_SIZE_LIMIT = 20 * 1024 * 1024; // 20 MB
 const CONVERSATION_IMG_SIZE_LIMIT = 10 * 1024 * 1024; // 10 MB
@@ -52,7 +63,39 @@ export class ConversationsController {
     private readonly webCrawlService: WebCrawlService,
     private readonly uploadService: UploadService,
     private readonly resourcesService: ResourcesService,
+    private readonly entitlementsService: EntitlementsService,
+    private readonly usageService: UsageService,
   ) {}
+
+  /**
+   * POST /conversations/:id/summary/retry
+   * Asks for the meeting summary again after it failed. Quota-aware (same allowance as the
+   * automatic summary) and idempotent: a summary already being generated is left alone.
+   * The voice gateway's summary sweep does the work; the client sees summary_requested_at
+   * set straight away and polls summary_status as usual.
+   */
+  @Post(':id/summary/retry')
+  @HttpCode(HttpStatus.ACCEPTED)
+  async retrySummary(
+    @CurrentUser('id') userId: string,
+    @Param('id', ParseUUIDPipe) conversationId: string,
+  ) {
+    await this.conversationService.assertOwnership(conversationId, userId);
+    const conv = (await this.conversationService.getConversation(conversationId, userId)) as Record<string, any> | null;
+    if (conv?.summary_status === 'pending') return { status: 'pending' };
+
+    const { entitlements } = await this.entitlementsService.getUserEntitlements(userId);
+    const usage = await this.usageService.getStatus(userId, 'documents', entitlements.maxDocumentsPerMonth);
+    const quota = buildDocumentQuota(entitlements, usage);
+    if (!quota.canGenerate) {
+      throw new ForbiddenException({ message: quota.message, reason: quota.reason, documentQuota: quota });
+    }
+
+    await this.conversationService.requestSummary(conversationId, userId, {
+      requestedAt: new Date(Date.now() - SUMMARY_RETRY_BACKDATE_MS),
+    });
+    return { status: 'requested' };
+  }
 
   /**
    * GET /conversations

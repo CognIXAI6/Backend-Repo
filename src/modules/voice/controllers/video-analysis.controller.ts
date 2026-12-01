@@ -52,15 +52,25 @@ export class VideoAnalysisController {
       throw new ForbiddenException('Upgrade your account to use this feature.');
     }
 
-    const status = await this.usageService.getStatus(userId, 'video_analyses', entitlements.maxVideoAnalysesPerMonth);
-    if (!status.canUse) {
+    // Reserve the analysis atomically BEFORE the work. The old check-then-consume let
+    // parallel uploads all pass the check and exceed the monthly cap.
+    const reserved = await this.usageService.tryConsume(userId, 'video_analyses', 1, entitlements.maxVideoAnalysesPerMonth);
+    if (!reserved.canUse) {
       throw new ForbiddenException(
-        `You've used all ${status.limit} video analyses included in your plan this month. Upgrade for more.`,
+        `You've used all ${reserved.limit} video analyses included in your plan this month. Upgrade for more.`,
       );
     }
 
-    const result = await this.videoAnalysisService.analyseVideo(file);
-    await this.usageService.tryConsume(userId, 'video_analyses', 1, entitlements.maxVideoAnalysesPerMonth);
+    let result;
+    try {
+      result = await this.videoAnalysisService.analyseVideo(file, {
+        maxDurationSeconds: entitlements.maxVideoMinutesPerAnalysis > 0 ? entitlements.maxVideoMinutesPerAnalysis * 60 : undefined,
+      });
+    } catch (err) {
+      // A failed analysis (bad file, too long, no speech) does not use up the allowance.
+      await this.usageService.release(userId, 'video_analyses', 1).catch(() => undefined);
+      throw err;
+    }
 
     return {
       data: result,

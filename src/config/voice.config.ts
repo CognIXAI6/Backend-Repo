@@ -6,6 +6,8 @@ export const voiceConfig = registerAs('voice', () => ({
   claudeModel: process.env.CLAUDE_MODEL || 'claude-sonnet-4-6',
   tavilyApiKey: process.env.TAVILY_API_KEY,
   voiceVerificationUrl: process.env.VOICE_VERIFICATION_URL,
+  /** Shared secret sent as X-API-Key to speechbrain-api (its API_KEY). */
+  voiceVerificationApiKey: process.env.VOICE_VERIFICATION_API_KEY,
 }));
 
 
