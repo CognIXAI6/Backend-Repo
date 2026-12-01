@@ -1017,7 +1017,7 @@ describe('VoiceGateway auto-generated conversation summary', () => {
       const { gateway } = createSummaryGateway();
       const first = deferred();
       const order: string[] = [];
-      const run = jest.spyOn(gateway, 'runAutoSummary').mockImplementation(async () => {
+      const run = jest.spyOn(gateway.summaries, 'runAutoSummary').mockImplementation(async () => {
         order.push('run-start');
         if (run.mock.calls.length === 1) await first.promise;
         order.push('run-end');
@@ -1073,7 +1073,7 @@ describe('VoiceGateway auto-generated conversation summary', () => {
     it('a failed in-flight run still lets the queued follow-up proceed', async () => {
       const { gateway } = createSummaryGateway();
       const first = deferred();
-      const run = jest.spyOn(gateway, 'runAutoSummary').mockImplementation(async () => {
+      const run = jest.spyOn(gateway.summaries, 'runAutoSummary').mockImplementation(async () => {
         if (run.mock.calls.length === 1) { await first.promise; throw new Error('boom'); }
       });
       const client = createFakeClient('sock-1');
@@ -1089,7 +1089,7 @@ describe('VoiceGateway auto-generated conversation summary', () => {
     it('different conversations never block each other', async () => {
       const { gateway } = createSummaryGateway();
       const first = deferred();
-      const run = jest.spyOn(gateway, 'runAutoSummary').mockImplementation(async () => { if (run.mock.calls.length === 1) await first.promise; });
+      const run = jest.spyOn(gateway.summaries, 'runAutoSummary').mockImplementation(async () => { if (run.mock.calls.length === 1) await first.promise; });
       const client = createFakeClient('sock-1');
       const a = gateway.autoGenerateConversationSummary(client, createFakeSession({ conversationId: 'conv-A' }));
       await Promise.resolve();

@@ -24,7 +24,7 @@ describe('VoiceGateway owed summary sweep', () => {
   it('finishes an owed summary lost to a restart and clears the marker once ready', async () => {
     const cs = conv([{ id: 'c1', user_id: 'u1', summary_attempts: 0 }], { c1: { summary_status: 'ready' } });
     const gw = gatewayWith(cs);
-    const regen = jest.spyOn(gw, 'regenerateSummaryForConversation').mockResolvedValue({});
+    const regen = jest.spyOn(gw.summaries, 'regenerateSummaryForConversation').mockResolvedValue({});
     await expect(gw.sweepOwedSummaries()).resolves.toBe(1);
     expect(cs.takeSummaryAttempt).toHaveBeenCalledWith('c1', 'u1', 0);
     expect(regen).toHaveBeenCalledWith('c1', 'u1');
@@ -48,7 +48,7 @@ describe('VoiceGateway owed summary sweep', () => {
   it('clears at once when a retry cannot help', async () => {
     const cs = conv([{ id: 'c1', user_id: 'u1', summary_attempts: 0 }], { c1: { summary_status: 'failed', summary_skip_reason: 'context_too_large' } });
     const gw = gatewayWith(cs);
-    jest.spyOn(gw, 'regenerateSummaryForConversation').mockResolvedValue({});
+    jest.spyOn(gw.summaries, 'regenerateSummaryForConversation').mockResolvedValue({});
     await gw.sweepOwedSummaries();
     expect(cs.clearSummaryRequest).toHaveBeenCalled();
   });
@@ -62,7 +62,7 @@ describe('VoiceGateway owed summary sweep', () => {
     gw.sessions.set('sock', { conversationId: 'live' });
     gw.pendingDisconnectSummaries.set('grace', setTimeout(() => undefined, 0));
     gw.summariesInFlight.add('running');
-    const regen = jest.spyOn(gw, 'regenerateSummaryForConversation').mockResolvedValue({});
+    const regen = jest.spyOn(gw.summaries, 'regenerateSummaryForConversation').mockResolvedValue({});
     await expect(gw.sweepOwedSummaries()).resolves.toBe(0);
     expect(regen).not.toHaveBeenCalled();
     expect(cs.takeSummaryAttempt).not.toHaveBeenCalled();
@@ -72,7 +72,7 @@ describe('VoiceGateway owed summary sweep', () => {
     const cs = conv([{ id: 'c1', user_id: 'u1', summary_attempts: 0 }], {});
     cs.takeSummaryAttempt.mockResolvedValue(false);
     const gw = gatewayWith(cs);
-    const regen = jest.spyOn(gw, 'regenerateSummaryForConversation').mockResolvedValue({});
+    const regen = jest.spyOn(gw.summaries, 'regenerateSummaryForConversation').mockResolvedValue({});
     await gw.sweepOwedSummaries();
     expect(regen).not.toHaveBeenCalled();
   });
