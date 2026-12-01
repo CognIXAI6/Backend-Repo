@@ -106,6 +106,8 @@ export interface Conversation {
   summary_status: SummaryStatus;
   summary_skip_reason: string | null;
   summary_document_id: string | null;
+  summary_requested_at?: Date | null;
+  summary_attempts?: number;
 }
 
 export interface ConversationSummaryPart {
@@ -646,6 +648,53 @@ export class ConversationService {
       });
     }
     return (await q.update(update)) > 0;
+  }
+
+  /** Marks that a summary is owed (a recording ended, or the user asked to retry). Resets the retry budget. */
+  async requestSummary(conversationId: string, userId: string, opts: { requestedAt?: Date } = {}): Promise<boolean> {
+    const n = await this.knex('conversations')
+      .where({ id: conversationId, user_id: userId })
+      .whereNull('deleted_at')
+      .update({ summary_requested_at: opts.requestedAt ?? new Date(), summary_attempts: 0 });
+    return n > 0;
+  }
+
+  /** The summary reached a final state (ready, skipped, or failed for good): nothing is owed any more. */
+  async clearSummaryRequest(conversationId: string, userId: string): Promise<void> {
+    await this.knex('conversations')
+      .where({ id: conversationId, user_id: userId })
+      .update({ summary_requested_at: null });
+  }
+
+  /**
+   * Conversations still owed a summary, requested before `requestedBefore`, under the retry budget,
+   * and not held by a live run (a 'pending' claim younger than the stale window). Oldest first.
+   */
+  async findOwedSummaries(
+    requestedBefore: Date,
+    maxAttempts: number,
+    limit: number,
+    staleAfterMs = 10 * 60 * 1000,
+  ): Promise<Array<{ id: string; user_id: string; summary_attempts: number }>> {
+    const staleBefore = new Date(Date.now() - staleAfterMs);
+    return this.knex('conversations')
+      .whereNotNull('summary_requested_at')
+      .whereNull('deleted_at')
+      .where('summary_requested_at', '<', requestedBefore)
+      .where('summary_attempts', '<', maxAttempts)
+      .where((q) => q.whereNot('summary_status', 'pending').orWhere('updated_at', '<', staleBefore))
+      .orderBy('summary_requested_at', 'asc')
+      .limit(limit)
+      .select('id', 'user_id', 'summary_attempts');
+  }
+
+  /** Counts one automatic attempt; returns false if another sweeper took this attempt first. */
+  async takeSummaryAttempt(conversationId: string, userId: string, expectedAttempts: number): Promise<boolean> {
+    const n = await this.knex('conversations')
+      .where({ id: conversationId, user_id: userId, summary_attempts: expectedAttempts })
+      .whereNotNull('summary_requested_at')
+      .update({ summary_attempts: expectedAttempts + 1 });
+    return n > 0;
   }
 
   async setSummaryStatus(

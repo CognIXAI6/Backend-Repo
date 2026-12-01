@@ -304,6 +304,15 @@ const UNATTRIBUTED_SPEAKER_LABEL = 'Unknown speaker';
 /** Upper bound Stop waits for an AI turn that is already being processed. */
 const IN_FLIGHT_TURN_WAIT_MS = 20_000;
 
+/** How often the gateway looks for summaries still owed (lost to a restart, or failed). */
+export const SUMMARY_SWEEP_INTERVAL_MS = 60_000;
+/** An owed summary is only swept once it is older than the live paths' own windows (90s disconnect grace). */
+export const SUMMARY_SWEEP_MIN_AGE_MS = 2 * 60_000;
+/** Automatic summary attempts per request before the summary is left failed for the user to retry. */
+export const SUMMARY_MAX_ATTEMPTS = 3;
+/** Failure reasons a retry cannot fix. */
+const NON_RETRYABLE_SUMMARY_REASONS = new Set(['context_too_large']);
+
 /** How long before the voice allowance runs out the client is warned. */
 export const VOICE_CAP_WARNING_SECONDS = 120;
 /** Longest single recording a guest (not signed in) may stream. */
@@ -313,7 +322,7 @@ const GUEST_ALLOWED_VOICE_MODES: readonly RealtimeMode[] = ['single'];
 type SummaryFailureReason = 'context_too_large' | 'generation_timeout' | 'generation_error';
 const SUMMARY_FAILURE_MESSAGES: Record<SummaryFailureReason, string> = {
   context_too_large: 'This conversation is too long to summarise automatically.',
-  generation_timeout: 'Summary generation took too long. It will be retried the next time you stop this conversation.',
+  generation_timeout: 'Summary generation took too long. We will retry it automatically in a few minutes.',
   generation_error: "We couldn't generate your conversation summary.",
 };
 
@@ -647,6 +656,83 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       `lifecycle event=gateway_boot serverBootId=${this.bootId} pid=${process.pid} startedAt=${new Date(this.bootedAt).toISOString()}` +
       (Number.isFinite(restarts) ? ` pm2Restarts=${restarts}` : ''),
     );
+    // Finish summaries owed from before this boot, then keep checking. Timers are unref'd
+    // so they never hold the process open, and are skipped once shutdown starts.
+    const sweep = () => void this.sweepOwedSummaries().catch((err) =>
+      this.logger.error(`summary sweep failed: ${describeError(err)}`),
+    );
+    this.summarySweepTimer = setInterval(sweep, SUMMARY_SWEEP_INTERVAL_MS);
+    (this.summarySweepTimer as { unref?: () => void }).unref?.();
+    const first = setTimeout(sweep, 30_000);
+    (first as { unref?: () => void }).unref?.();
+  }
+
+  private summarySweepTimer: ReturnType<typeof setInterval> | null = null;
+  private summarySweepRunning = false;
+
+  /**
+   * Finishes summaries recorded as owed in the database that no live path is handling:
+   * runs lost to a restart (the 90s disconnect timer and in-flight runs live in memory),
+   * and failed runs worth retrying. Bounded per request by SUMMARY_MAX_ATTEMPTS.
+   */
+  async sweepOwedSummaries(): Promise<number> {
+    if (this.shuttingDown || this.summarySweepRunning) return 0;
+    this.summarySweepRunning = true;
+    let ran = 0;
+    try {
+      const owed = await this.conversationService.findOwedSummaries(
+        new Date(Date.now() - SUMMARY_SWEEP_MIN_AGE_MS),
+        SUMMARY_MAX_ATTEMPTS,
+        5,
+      );
+      const live = new Set([...this.sessions.values()].map((x) => x.conversationId));
+      for (const row of owed) {
+        if (this.shuttingDown) break;
+        if (live.has(row.id) || this.pendingDisconnectSummaries.has(row.id) || this.summariesInFlight.has(row.id)) continue;
+        if (!(await this.conversationService.takeSummaryAttempt(row.id, row.user_id, row.summary_attempts))) continue;
+        ran++;
+        this.logger.log(`lifecycle event=summary_sweep conversation=${row.id} attempt=${row.summary_attempts + 1}`);
+        try {
+          await this.regenerateSummaryForConversation(row.id, row.user_id);
+        } catch (err) {
+          this.logger.warn(`summary sweep run failed for ${row.id}: ${describeError(err)}`);
+        }
+        await this.settleSummaryRequest(row.id, row.user_id, { lastAttempt: row.summary_attempts + 1 >= SUMMARY_MAX_ATTEMPTS });
+      }
+    } finally {
+      this.summarySweepRunning = false;
+    }
+    return ran;
+  }
+
+  /**
+   * Clears the owed marker once the summary is final: ready, skipped, failed for a reason a
+   * retry cannot fix, or failed on the last automatic attempt. A 'pending' or retryable
+   * failure stays owed so the sweep picks it up.
+   */
+  private async settleSummaryRequest(conversationId: string, userId: string, opts: { lastAttempt?: boolean } = {}): Promise<void> {
+    try {
+      const conv = (await this.conversationService.getConversation(conversationId, userId)) as Record<string, any> | null;
+      const status = conv?.summary_status;
+      const reason = conv?.summary_skip_reason ?? null;
+      const final =
+        status === 'ready' ||
+        status === 'skipped' ||
+        status === 'not_started' ||
+        (status === 'failed' && (opts.lastAttempt || NON_RETRYABLE_SUMMARY_REASONS.has(reason)));
+      if (final) await this.conversationService.clearSummaryRequest(conversationId, userId);
+    } catch (err) {
+      this.logger.warn(`Could not settle summary request for ${conversationId}: ${describeError(err)}`);
+    }
+  }
+
+  /** Durable record that this conversation is owed a summary; never blocks or throws. */
+  private async markSummaryOwed(session: ActiveSession): Promise<void> {
+    try {
+      await this.conversationService.requestSummary(session.conversationId, session.userId);
+    } catch (err) {
+      this.logger.warn(`Could not record summary request (trace=${session.traceId}): ${describeError(err)}`);
+    }
   }
 
   private restartNotice() {
@@ -683,6 +769,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
    */
   async beforeApplicationShutdown(signal?: string): Promise<void> {
     this.shuttingDown = true;
+    if (this.summarySweepTimer) clearInterval(this.summarySweepTimer);
     const sessionCount = this.sessions.size;
     const mem = process.memoryUsage();
     // Always logged (even with no sessions) so a restart caused by memory pressure (PM2 max_memory_restart)
@@ -771,6 +858,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     if (session) this.logLifecycle(session, 'session_terminal', { reason: 'client_disconnect' satisfies SessionTerminalReason, drainComplete: drain.complete });
 
     if (session && !session.isGuest) {
+      await this.markSummaryOwed(session);
       this.scheduleDisconnectSummary(client, session, drain.complete);
       // Unexpected drop: close this socket's timing session as interrupted
       // (partial). A reconnect re-registers the same logical id and resumes it.
@@ -2165,6 +2253,9 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
   @SubscribeMessage('session:end')
   async handleSessionEnd(@ConnectedSocket() client: Socket): Promise<void> {
     const session = this.sessions.get(client.id);
+    // Recorded before the drain: if this process dies at any point from here on, the
+    // gateway sweep still produces the summary.
+    if (session && !session.isGuest) await this.markSummaryOwed(session);
 
     // Stop ordering: wait for the turn that is running, process the final text
     // queued behind it, and wait for that too — all before cleanupSession clears the
@@ -2196,7 +2287,15 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     this.cleanupSession(client.id);
     client.emit(
       'session:ended',
-      session ? { reason: 'explicit_end' satisfies SessionTerminalReason, drainComplete: drain.complete, correlation: endCorrelation } : undefined,
+      session
+        ? {
+          reason: 'explicit_end' satisfies SessionTerminalReason,
+          drainComplete: drain.complete,
+          correlation: endCorrelation,
+          // Clients show "Preparing your summary" straight away instead of waiting for a poll.
+          summaryRequested: !session.isGuest,
+        }
+        : undefined,
     );
   }
 
@@ -2486,10 +2585,12 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       await this.conversationService
         .setSummaryStatus(session.conversationId, session.userId, 'failed', { skipReason: 'final_turns_incomplete' })
         .catch((err) => this.logger.error('Failed to mark summary incomplete:', err));
+      // Left owed: once the slow turns have persisted, the sweep generates the summary.
       return;
     }
     this.saveSessionMemory(session).catch((err) => this.logger.error('Memory save failed:', err));
     await this.autoGenerateConversationSummary(client, session);
+    await this.settleSummaryRequest(session.conversationId, session.userId);
   }
 
   /**
