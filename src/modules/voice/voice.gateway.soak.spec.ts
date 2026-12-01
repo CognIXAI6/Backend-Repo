@@ -94,7 +94,7 @@ describe('voice gateway soak (fake timers)', () => {
       noop, { log: jest.fn() } as any, { verify: jest.fn().mockReturnValue({ sub: 'u1' }) } as any, { get: jest.fn().mockReturnValue('secret') } as any,
       noop, noop, noop,
       { getUserEntitlements: jest.fn().mockResolvedValue({ tier: 'xpress', entitlements: { allowedVoiceModes: ['single', 'multiple_speaker'], maxVoiceMinutesPerMonth: null, maxMessagesPerMonth: 1_000_000 } }) } as any,
-      { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined) } as any,
+      { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined), recordUsage: jest.fn().mockResolvedValue(undefined) } as any,
       { getEffectiveLanguage: jest.fn().mockResolvedValue('en') } as any,
     );
     client = { id: 'sock-soak', emit: jest.fn((event: string, payload?: unknown) => { emitted.push([event, payload]); }) };
