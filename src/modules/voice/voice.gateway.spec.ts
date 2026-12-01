@@ -513,7 +513,7 @@ describe('VoiceGateway processPrompt — blocked web search signal', () => {
       getStatus: jest.fn((_userId: string, kind: string) =>
         kind === 'web_searches' ? Promise.resolve(opts.webSearchStatus) : Promise.resolve({ canUse: true, used: 0, limit: 10 }),
       ),
-      tryConsume: jest.fn().mockResolvedValue(undefined),
+      tryConsume: jest.fn().mockResolvedValue(undefined), recordUsage: jest.fn().mockResolvedValue(undefined),
     };
     const settingsService = { getEffectiveLanguage: jest.fn().mockResolvedValue('en') };
     const claudeService = {
@@ -629,7 +629,7 @@ describe('VoiceGateway auto-generated conversation summary', () => {
       generateSummaryReport: jest.fn(),
       buildSummaryReportPdfBuffer: jest.fn().mockResolvedValue(Buffer.from('pdf-bytes')),
     };
-    const usageService = { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined) };
+    const usageService = { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined), recordUsage: jest.fn().mockResolvedValue(undefined) };
     const pushNotificationService = { sendToUser: jest.fn().mockResolvedValue(undefined) };
     const usersService = { findById: jest.fn().mockResolvedValue({ id: 'user-1', email: 'owner@example.com' }) };
     const emailService = { sendConversationSummaryEmail: jest.fn().mockResolvedValue(undefined) };

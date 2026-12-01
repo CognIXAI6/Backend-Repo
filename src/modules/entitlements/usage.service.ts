@@ -81,6 +81,25 @@ export class UsageService {
    * `limit` — a single conditional UPDATE, not a read-then-write, so two
    * concurrent requests can't both slip past the cap.
    */
+  /**
+   * Records usage that has ALREADY happened (seconds streamed, searches run), so it is
+   * always counted in full even when it takes the user past the cap. tryConsume's
+   * all-or-nothing conditional update is right for gating something before it happens,
+   * but for after-the-fact metering it silently dropped the whole amount whenever it
+   * exceeded what was left, so a long session over the allowance was never counted.
+   * The returned status reflects the post-increment total (canUse false once at or over).
+   */
+  async recordUsage(userId: string, kind: UsageKind, amount: number, limit: number | null): Promise<UsageStatus> {
+    if (amount <= 0) return this.getStatus(userId, kind, limit);
+    const column = COLUMN_BY_KIND[kind];
+    await this.findOrCreateRow(userId);
+    const [updated] = await this.knex('usage_counters')
+      .where({ user_id: userId, period_start: this.currentPeriodStart() })
+      .update({ [column]: this.knex.raw(`${column} + ?`, [amount]), updated_at: new Date() })
+      .returning('*');
+    return this.statusFromRow(updated ?? {}, kind, limit);
+  }
+
   async tryConsume(
     userId: string,
     kind: UsageKind,

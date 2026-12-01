@@ -58,7 +58,7 @@ d('summary context (real Postgres)', () => {
       noop, { sendConversationSummaryEmail: jest.fn() } as any, { log: jest.fn() } as any, noop, noop, noop,
       { generateSummaryReport, buildSummaryReportPdfBuffer: jest.fn().mockResolvedValue(Buffer.from('pdf')) } as any,
       { sendToUser: jest.fn().mockResolvedValue(undefined) } as any, noop,
-      { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined) } as any, noop,
+      { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined), recordUsage: jest.fn().mockResolvedValue(undefined) } as any, noop,
     );
     return { gateway, generateSummaryReport };
   };

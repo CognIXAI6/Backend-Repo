@@ -3458,7 +3458,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
               }
               if (webSearchCalls > 0) {
                 this.usageService
-                  .tryConsume(session.userId, 'web_searches', webSearchCalls, session.entitlements.maxWebSearchesPerMonth)
+                  .recordUsage(session.userId, 'web_searches', webSearchCalls, session.entitlements.maxWebSearchesPerMonth)
                   .catch((err) => this.logger.error(`Failed to record web search usage (trace=${session.traceId}): ${describeError(err)}`));
               }
             }
@@ -5074,8 +5074,10 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       const elapsedSeconds = Math.round((Date.now() - session.startedAt) / 1000);
       const maxMinutes = session.entitlements.maxVoiceMinutesPerMonth;
       if (elapsedSeconds > 0) {
+        // recordUsage, not tryConsume: these seconds were already streamed, so they must be
+        // counted in full even past the cap (tryConsume dropped the whole amount in that case).
         this.usageService
-          .tryConsume(session.userId, 'voice_seconds', elapsedSeconds, maxMinutes !== null ? maxMinutes * 60 : null)
+          .recordUsage(session.userId, 'voice_seconds', elapsedSeconds, maxMinutes !== null ? maxMinutes * 60 : null)
           .catch((err) => this.logger.error(`Failed to record voice usage (trace=${session.traceId}): ${describeError(err)}`));
       }
     }
