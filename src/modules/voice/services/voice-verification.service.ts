@@ -29,6 +29,7 @@ export class VoiceVerificationService {
   private readonly baseUrl: string | undefined;
 
   // ── Circuit breaker state ─────────────────────────────────────────────────
+  private readonly apiKey: string | undefined;
   private failureCount = 0;
   private circuitOpenUntil = 0;
   private readonly FAILURE_THRESHOLD = 5;
@@ -36,6 +37,10 @@ export class VoiceVerificationService {
 
   constructor(private readonly configService: ConfigService) {
     this.baseUrl = this.configService.get<string>('voice.voiceVerificationUrl');
+    this.apiKey = this.configService.get<string>('voice.voiceVerificationApiKey') || undefined;
+    if (this.baseUrl && !this.apiKey) {
+      this.logger.warn('VOICE_VERIFICATION_API_KEY not set — calls to the voice service are unauthenticated');
+    }
     if (!this.baseUrl) {
       this.logger.warn('VOICE_VERIFICATION_URL not set — voice ID features disabled');
     } else {
@@ -184,7 +189,9 @@ export class VoiceVerificationService {
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const response = await fetch(url, { ...init, signal: controller.signal });
+      const headers = new Headers(init.headers);
+      if (this.apiKey) headers.set('X-API-Key', this.apiKey);
+      const response = await fetch(url, { ...init, headers, signal: controller.signal });
 
       if (!response.ok) {
         const body = await response.text().catch(() => '');
