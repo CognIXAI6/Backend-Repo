@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { VoiceGateway, VOICE_CAP_WARNING_SECONDS, GUEST_MAX_SESSION_SECONDS } from './voice.gateway';
+import { VoiceGateway, VOICE_CAP_WARNING_SECONDS, GUEST_MAX_SESSION_SECONDS, planModeFor } from './voice.gateway';
 
 const noop = {} as any;
 function gatewayWith(overrides: Record<number, any> = {}) {
@@ -92,5 +92,12 @@ describe('VoiceGateway voice allowance cap', () => {
 
   it('guest sessions are capped at the guest maximum', () => {
     expect(GUEST_MAX_SESSION_SECONDS).toBe(600);
+  });
+
+  it('listener mode is gated and billed as single mode', () => {
+    expect(planModeFor('listener')).toBe('single');
+    expect(planModeFor(undefined)).toBe('single');
+    expect(planModeFor('dual_speaker')).toBe('dual_speaker');
+    expect(planModeFor('multiple_speaker')).toBe('multiple_speaker');
   });
 });

@@ -64,6 +64,16 @@ import { buildUnclearFallback, buildDocumentReadyFallback } from './constants/fa
 
 type RealtimeMode = 'single' | 'dual_speaker' | 'multiple_speaker';
 
+/**
+ * The plan mode a requested session mode is billed and gated as. Mobile's Listener mode
+ * (solo recording, no speakers) is a single-speaker session; it used to be compared
+ * against allowedVoiceModes as 'listener', which no plan lists, so it was refused for everyone.
+ */
+export function planModeFor(mode: unknown): RealtimeMode {
+  if (mode === 'dual_speaker' || mode === 'multiple_speaker') return mode;
+  return 'single';
+}
+
 interface ClientAudioFormatHint {
   mimeType?: string;
   encoding?: string;
@@ -938,7 +948,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       // Guests get what the Free plan gets. Without this, a signed-out user could open
       // diarised dual/multi speaker sessions that signed-in Free users are refused.
       // Checked before any lookup or provider connection so the refusal is immediate.
-      const requestedMode: RealtimeMode = payload.mode ?? 'single';
+      const requestedMode = planModeFor(payload.mode);
       if (isGuest && !GUEST_ALLOWED_VOICE_MODES.includes(requestedMode)) {
         this.emitEntitlementBlocked(client, 'mode_not_permitted', 'Sign up to use multi-speaker recording.', { mode: requestedMode, guest: true });
         return;
@@ -1037,7 +1047,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       if (!isGuest) {
         ({ tier, entitlements } = await this.entitlementsService.getUserEntitlements(userId));
 
-        if (!entitlements.allowedVoiceModes.includes(mode)) {
+        if (!entitlements.allowedVoiceModes.includes(planModeFor(mode))) {
           // Checked here, before the Deepgram connect below, so a blocked
           // user gets this immediately instead of the mic UI sitting open
           // waiting on a "ready" event that will never arrive.
