@@ -103,7 +103,7 @@ d('session resilience (real Postgres)', () => {
         noop, claude as any, conversations, noop, noop, noop, { findById: jest.fn().mockResolvedValue({ id: userId, email: 'owner@example.com' }) } as any,
         noop, { sendConversationSummaryEmail: jest.fn().mockResolvedValue(undefined) } as any, { log: jest.fn() } as any,
         noop, noop, noop, documentService as any, { sendToUser: jest.fn().mockResolvedValue(undefined) } as any, noop,
-        { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined) } as any, noop,
+        { getStatus: jest.fn().mockResolvedValue({ canUse: true }), tryConsume: jest.fn().mockResolvedValue(undefined), recordUsage: jest.fn().mockResolvedValue(undefined) } as any, noop,
       );
       gateway.DISCONNECT_SUMMARY_GRACE_MS = 40; // stands in for the 90 s grace
       const entitlements = { maxDocumentsPerMonth: 10, allowedDocumentDepths: ['brief'] };

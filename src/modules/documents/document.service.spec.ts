@@ -65,7 +65,9 @@ describe('DocumentService.generateAndUpload — upload timeout wiring', () => {
     await expect(
       service.generateAndUpload({ userId: 'user-1', title: 'Quick Sync', topic: 't', sections }),
     ).rejects.toThrow('Document upload timed out');
-  });
+    // The first docx render in a worker loads the docx library; under a full parallel
+    // run that cold start alone can exceed jest's 5s default, so allow more headroom.
+  }, 20_000);
 
   it('resolves normally when the upload completes well before the timeout', async () => {
     (cloudinary.uploader.upload_stream as jest.Mock).mockImplementation((_opts: any, cb: any) => {

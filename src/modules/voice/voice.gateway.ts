@@ -64,6 +64,16 @@ import { buildUnclearFallback, buildDocumentReadyFallback } from './constants/fa
 
 type RealtimeMode = 'single' | 'dual_speaker' | 'multiple_speaker';
 
+/**
+ * The plan mode a requested session mode is billed and gated as. Mobile's Listener mode
+ * (solo recording, no speakers) is a single-speaker session; it used to be compared
+ * against allowedVoiceModes as 'listener', which no plan lists, so it was refused for everyone.
+ */
+export function planModeFor(mode: unknown): RealtimeMode {
+  if (mode === 'dual_speaker' || mode === 'multiple_speaker') return mode;
+  return 'single';
+}
+
 interface ClientAudioFormatHint {
   mimeType?: string;
   encoding?: string;
@@ -232,6 +242,10 @@ interface ActiveSession {
   // ── Idle timeout ─────────────────────────────────────────────────────────
   idleTimeoutHandle: ReturnType<typeof setTimeout> | null;
 
+  // ── Voice allowance (mid-session cap) ────────────────────────────────────
+  /** Warning + hard-stop timers for the plan's remaining voice minutes (or the guest cap). */
+  voiceCapTimers?: Array<ReturnType<typeof setTimeout>>;
+
   // ── Stream-aware audio sequencing ────────────────────────────────────────
   /**
    * Stable UUID for this recording session — used to scope segment corrections.
@@ -289,6 +303,13 @@ const UNATTRIBUTED_SPEAKER_LABEL = 'Unknown speaker';
 
 /** Upper bound Stop waits for an AI turn that is already being processed. */
 const IN_FLIGHT_TURN_WAIT_MS = 20_000;
+
+/** How long before the voice allowance runs out the client is warned. */
+export const VOICE_CAP_WARNING_SECONDS = 120;
+/** Longest single recording a guest (not signed in) may stream. */
+export const GUEST_MAX_SESSION_SECONDS = 10 * 60;
+/** Voice modes a guest may use: the same as the Free plan. */
+const GUEST_ALLOWED_VOICE_MODES: readonly RealtimeMode[] = ['single'];
 type SummaryFailureReason = 'context_too_large' | 'generation_timeout' | 'generation_error';
 const SUMMARY_FAILURE_MESSAGES: Record<SummaryFailureReason, string> = {
   context_too_large: 'This conversation is too long to summarise automatically.',
@@ -784,6 +805,60 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     this.pendingDisconnectSummaries.delete(conversationId);
   }
 
+  // ─── voice allowance ────────────────────────────────────────────────────────
+
+  /**
+   * The monthly voice allowance used to be checked only at session start, so a session
+   * opened with one minute left could stream for hours. Arm a warning shortly before the
+   * remaining allowance runs out and a hard stop when it does. The stop goes through the
+   * normal session:end path, so final turns are drained and the summary still generates.
+   */
+  private scheduleVoiceCap(client: Socket, session: ActiveSession, budgetSeconds: number | null): void {
+    this.clearVoiceCap(session);
+    if (budgetSeconds === null) return;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const warnInSeconds = budgetSeconds - VOICE_CAP_WARNING_SECONDS;
+    if (warnInSeconds > 0) {
+      timers.push(setTimeout(() => {
+        if (this.sessions.get(client.id) !== session) return;
+        client.emit('entitlement:warning', {
+          reason: session.isGuest ? 'guest_voice_limit_soon' : 'voice_minutes_low',
+          remainingSeconds: VOICE_CAP_WARNING_SECONDS,
+          message: session.isGuest
+            ? 'Guest recordings stop in 2 minutes. Sign up to keep recording.'
+            : 'You have 2 voice minutes left this month. Recording will stop when they run out.',
+        });
+      }, warnInSeconds * 1000));
+    }
+    timers.push(setTimeout(() => {
+      void this.stopForVoiceCap(client, session).catch((err) =>
+        this.logger.error(`voice cap stop failed (trace=${session.traceId}): ${describeError(err)}`),
+      );
+    }, Math.max(0, budgetSeconds) * 1000));
+    for (const t of timers) (t as { unref?: () => void }).unref?.();
+    session.voiceCapTimers = timers;
+  }
+
+  private clearVoiceCap(session: ActiveSession): void {
+    for (const t of session.voiceCapTimers ?? []) clearTimeout(t);
+    session.voiceCapTimers = [];
+  }
+
+  private async stopForVoiceCap(client: Socket, session: ActiveSession): Promise<void> {
+    if (this.sessions.get(client.id) !== session) return;
+    this.logLifecycle(session, 'voice_cap_reached', { isGuest: session.isGuest });
+    // Blocked first so the client stops capturing immediately; then the normal end path.
+    this.emitEntitlementBlocked(
+      client,
+      session.isGuest ? 'guest_voice_limit' : 'voice_minutes_exhausted',
+      session.isGuest
+        ? 'Guest recordings are limited to 10 minutes. Sign up to keep recording.'
+        : "You've used all the voice minutes included in your plan this month. Your summary is still being prepared. Upgrade for more.",
+      { midSession: true, ...(session.entitlements ? { limitMinutes: session.entitlements.maxVoiceMinutesPerMonth } : {}) },
+    );
+    await this.handleSessionEnd(client);
+  }
+
   // ─── session:start ──────────────────────────────────────────────────────────
 
   @SubscribeMessage('session:start')
@@ -867,6 +942,15 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
         }
       } else {
         this.emitError(client, 'AUTH_REQUIRED', 'session:start called with no auth credentials', { clientMessage: 'Authentication required. Please sign in and try again.', severity: 'warn' });
+        return;
+      }
+
+      // Guests get what the Free plan gets. Without this, a signed-out user could open
+      // diarised dual/multi speaker sessions that signed-in Free users are refused.
+      // Checked before any lookup or provider connection so the refusal is immediate.
+      const requestedMode = planModeFor(payload.mode);
+      if (isGuest && !GUEST_ALLOWED_VOICE_MODES.includes(requestedMode)) {
+        this.emitEntitlementBlocked(client, 'mode_not_permitted', 'Sign up to use multi-speaker recording.', { mode: requestedMode, guest: true });
         return;
       }
 
@@ -955,11 +1039,15 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       // off mid-sentence — consistent with the ledger's fair-use framing.
       let tier: PlanType | undefined;
       let entitlements: PlanEntitlements | undefined;
+      /** Seconds of streaming left before this session must stop; null = no cap. */
+      let voiceBudgetSeconds: number | null = null;
+
+      if (isGuest) voiceBudgetSeconds = GUEST_MAX_SESSION_SECONDS;
 
       if (!isGuest) {
         ({ tier, entitlements } = await this.entitlementsService.getUserEntitlements(userId));
 
-        if (!entitlements.allowedVoiceModes.includes(mode)) {
+        if (!entitlements.allowedVoiceModes.includes(planModeFor(mode))) {
           // Checked here, before the Deepgram connect below, so a blocked
           // user gets this immediately instead of the mic UI sitting open
           // waiting on a "ready" event that will never arrive.
@@ -987,6 +1075,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
             );
             return;
           }
+          voiceBudgetSeconds = Math.max(0, entitlements.maxVoiceMinutesPerMonth * 60 - voiceStatus.used);
         }
       }
 
@@ -1232,6 +1321,8 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
           rosterSpeakers: speakerRoster.map((e) => ({ speakerId: e.speakerId, displayName: e.displayName, role: e.role })),
         } : {}),
       });
+
+      this.scheduleVoiceCap(client, session, voiceBudgetSeconds);
 
       // After ready, never before it: session start must not wait on a usage lookup.
       void this.emitDocumentQuotaIfBlocked(client, session, 'session_start').catch((err) =>
@@ -3458,7 +3549,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
               }
               if (webSearchCalls > 0) {
                 this.usageService
-                  .tryConsume(session.userId, 'web_searches', webSearchCalls, session.entitlements.maxWebSearchesPerMonth)
+                  .recordUsage(session.userId, 'web_searches', webSearchCalls, session.entitlements.maxWebSearchesPerMonth)
                   .catch((err) => this.logger.error(`Failed to record web search usage (trace=${session.traceId}): ${describeError(err)}`));
               }
             }
@@ -5053,6 +5144,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       clearTimeout(session.idleTimeoutHandle);
       session.idleTimeoutHandle = null;
     }
+    this.clearVoiceCap(session);
 
     session.audioBuffer = [];
     session.audioBufferBytes = 0;
@@ -5074,8 +5166,11 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       const elapsedSeconds = Math.round((Date.now() - session.startedAt) / 1000);
       const maxMinutes = session.entitlements.maxVoiceMinutesPerMonth;
       if (elapsedSeconds > 0) {
-        this.usageService
-          .tryConsume(session.userId, 'voice_seconds', elapsedSeconds, maxMinutes !== null ? maxMinutes * 60 : null)
+        // recordUsage, not tryConsume: these seconds were already streamed, so they must be
+        // counted in full even past the cap (tryConsume dropped the whole amount in that case).
+        // Promise.resolve().then: a synchronous throw from the usage service must never break cleanup.
+        Promise.resolve()
+          .then(() => this.usageService.recordUsage(session.userId, 'voice_seconds', elapsedSeconds, maxMinutes !== null ? maxMinutes * 60 : null))
           .catch((err) => this.logger.error(`Failed to record voice usage (trace=${session.traceId}): ${describeError(err)}`));
       }
     }

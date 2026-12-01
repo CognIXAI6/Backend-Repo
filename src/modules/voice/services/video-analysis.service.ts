@@ -25,6 +25,14 @@ const SUPPORTED_VIDEO_MIMES = new Set([
 ]);
 
 const MAX_DURATION_SECONDS = 60 * 60; // 1 hour hard cap
+/** extractAudio writes 16 kHz mono 16-bit PCM WAV: 32,000 bytes per second after a 44 byte header. */
+const EXTRACTED_WAV_BYTES_PER_SECOND = 16_000 * 2;
+const WAV_HEADER_BYTES = 44;
+
+/** Duration of the extracted audio, known before paying for transcription. */
+export function extractedAudioSeconds(audio: Buffer): number {
+  return Math.max(0, audio.length - WAV_HEADER_BYTES) / EXTRACTED_WAV_BYTES_PER_SECOND;
+}
 
 @Injectable()
 export class VideoAnalysisService {
@@ -35,7 +43,7 @@ export class VideoAnalysisService {
     this.logger.log(`ffmpeg path: ${ffmpegInstaller.path}`);
   }
 
-  async analyseVideo(file: Express.Multer.File): Promise<VideoAnalysisResult> {
+  async analyseVideo(file: Express.Multer.File, opts: { maxDurationSeconds?: number } = {}): Promise<VideoAnalysisResult> {
     if (!SUPPORTED_VIDEO_MIMES.has(file.mimetype)) {
       throw new BadRequestException(
         `Unsupported file type: ${file.mimetype}. Accepted: MP4, MOV, AVI, WebM, MKV.`,
@@ -47,6 +55,16 @@ export class VideoAnalysisService {
     );
 
     const audioBuffer = await this.extractAudio(file.buffer, file.originalname);
+
+    // The plan's per-video length limit is checked on the extracted audio, before the
+    // (billed) transcription call, instead of not at all.
+    const maxSeconds = Math.min(MAX_DURATION_SECONDS, opts.maxDurationSeconds ?? MAX_DURATION_SECONDS);
+    const seconds = extractedAudioSeconds(audioBuffer);
+    if (seconds > maxSeconds + 1) {
+      throw new BadRequestException(
+        `This video is ${Math.ceil(seconds / 60)} minutes long. Your plan allows videos up to ${Math.floor(maxSeconds / 60)} minutes.`,
+      );
+    }
     const { transcript, duration } = await this.transcribeAudio(audioBuffer);
 
     const wordCount = transcript.split(/\s+/).filter(Boolean).length;
