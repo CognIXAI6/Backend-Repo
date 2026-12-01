@@ -11,7 +11,11 @@ import {
 import { Logger, BeforeApplicationShutdown, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { Server, Socket } from 'socket.io';
+import { Server, Socket as IoSocket } from 'socket.io';
+import type { VoiceClientToServerEvents, VoiceServerToClientEvents } from './voice-event-contract';
+
+/** A /voice socket: only events in the contract can be emitted (checked at compile time). */
+export type Socket = IoSocket<VoiceClientToServerEvents, VoiceServerToClientEvents>;
 import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
 
@@ -338,7 +342,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
   private shuttingDown = false;
 
   @WebSocketServer()
-  server: Server;
+  server: Server<VoiceClientToServerEvents, VoiceServerToClientEvents>;
 
   private readonly logger = new Logger(VoiceGateway.name);
   private readonly sessions = new Map<string, ActiveSession>();

@@ -7,7 +7,7 @@
  * getters plus the few gateway hooks it needs, so behaviour is unchanged by the move.
  */
 import { Logger } from '@nestjs/common';
-import { Socket } from 'socket.io';
+import type { Socket } from '../voice.gateway';
 import { randomUUID } from 'crypto';
 import type { ActiveSession } from '../voice.gateway';
 import type { ClaudeService } from './claude.service';
