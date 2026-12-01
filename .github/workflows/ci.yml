@@ -23,3 +23,42 @@ jobs:
         run: npx jest --ci
       - name: Build
         run: npm run build
+
+  integration:
+    # The *.int.spec.ts suites run against a real Postgres with every migration applied.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: x
+          POSTGRES_DB: cognix_test
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_HOST: 127.0.0.1
+      DATABASE_PORT: 54329
+      DATABASE_NAME: cognix_test
+      DATABASE_USER: postgres
+      DATABASE_PASSWORD: x
+      NODE_ENV: development
+      TIMING_IT_DB_PORT: 54329
+      TIMING_IT_DB_NAME: cognix_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Enable extensions
+        run: psql "postgresql://postgres:x@127.0.0.1:54329/cognix_test" -c 'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"; CREATE EXTENSION IF NOT EXISTS pgcrypto;'
+      - name: Migrate
+        run: npx knex migrate:latest --knexfile knexfile.ts
+      - name: Integration tests
+        run: npx jest --ci int.spec
