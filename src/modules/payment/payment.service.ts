@@ -11,6 +11,16 @@ import { PlanType, isPaidTier } from '@/modules/entitlements/entitlements.types'
 import { EntitlementsService } from '@/modules/entitlements/entitlements.service';
 import { UsageService } from '@/modules/entitlements/usage.service';
 import { describeError } from '@/common/utils/log-safe.util';
+import { ErrorLogService } from '@/modules/error-log/error-log.service';
+import { EmailService } from '@/modules/email/email.service';
+import { LIVE_SUBSCRIPTION_STATUSES } from '@/modules/entitlements/entitlements.service';
+
+/**
+ * A Flutterwave charge must cover at least this share of the expected plan
+ * price. The tolerance absorbs FX movement between checkout and webhook; it does
+ * not let a token payment unlock a paid tier.
+ */
+const FLUTTERWAVE_MIN_AMOUNT_RATIO = 0.9;
 
 export type BillingCycle = 'monthly' | 'quarterly' | 'biannual' | 'yearly';
 
@@ -54,6 +64,8 @@ export class PaymentService {
     private flutterwaveService: FlutterwaveService,
     private entitlementsService: EntitlementsService,
     private usageService: UsageService,
+    private errorLogService?: ErrorLogService,
+    private emailService?: EmailService,
   ) {
     const secretKey = this.configService.get<string>('stripe.secretKey');
     if (!secretKey) {
@@ -307,10 +319,20 @@ export class PaymentService {
       this.logger.warn(`Pre-subscribe sync failed (non-fatal): ${(err as Error).message}`),
     );
 
-    const existing = await this.knex('subscriptions')
-      .where({ user_id: userId })
-      .whereIn('status', ['active', 'trialing'])
-      .first();
+    const existing = await this.getUserSubscription(userId);
+
+    if (existing?.status === 'past_due') {
+      throw new BadRequestException(
+        'Your last subscription payment failed. Please update your card from the payment email or your billing settings instead of starting a new subscription.',
+      );
+    }
+
+    if (existing?.cancel_at_period_end && existing.current_period_end) {
+      const endsOn = new Date(existing.current_period_end).toISOString().slice(0, 10);
+      throw new BadRequestException(
+        `Your current plan stays active until ${endsOn}. You can start a new subscription after it ends.`,
+      );
+    }
 
     if (existing) {
       throw new BadRequestException(
@@ -324,8 +346,8 @@ export class PaymentService {
     this.logger.log(`createCheckoutSession: user=${userId} country=${country} provider=${provider} currency=${currency}`);
 
     const frontendUrl = this.configService.get<string>('app.frontendUrl') ?? '';
-    const resolvedSuccessUrl = successUrl ?? `${frontendUrl}/payment/success`;
-    const resolvedCancelUrl = cancelUrl ?? `${frontendUrl}/payment/cancel`;
+    const resolvedSuccessUrl = this.safeRedirectUrl(successUrl, `${frontendUrl}/payment/success`);
+    const resolvedCancelUrl = this.safeRedirectUrl(cancelUrl, `${frontendUrl}/payment/cancel`);
 
     if (provider === 'flutterwave') {
       const checkoutUrl = await this.createFlutterwaveCheckout({
@@ -364,6 +386,67 @@ export class PaymentService {
     return { checkoutUrl: session.url, provider, currency };
   }
 
+  /**
+   * Checkout redirect targets come from the client, so only our own web
+   * origins (FRONTEND_URL with and without www, localhost in development) and
+   * the app's own URL schemes (PAYMENT_REDIRECT_SCHEMES, default "cognix") are
+   * honoured. Anything else falls back to the default page, so a crafted link
+   * cannot send a paying user to a lookalike site after Stripe.
+   */
+  private safeRedirectUrl(candidate: string | null | undefined, fallback: string): string {
+    if (!candidate) return fallback;
+    let url: URL;
+    try {
+      url = new URL(candidate);
+    } catch {
+      return fallback;
+    }
+
+    const schemes = (this.configService.get<string>('PAYMENT_REDIRECT_SCHEMES') ?? 'cognix')
+      .split(',')
+      .map((v) => v.trim().toLowerCase().replace(/:$/, ''))
+      .filter(Boolean);
+    const protocol = url.protocol.replace(/:$/, '').toLowerCase();
+    if (schemes.includes(protocol) || protocol === 'exp') {
+      // exp:// is Expo Go during development only.
+      if (protocol !== 'exp' || process.env.NODE_ENV !== 'production') return candidate;
+      return fallback;
+    }
+
+    if (protocol !== 'https' && protocol !== 'http') return fallback;
+
+    const allowedOrigins = new Set<string>();
+    const frontendUrl = this.configService.get<string>('app.frontendUrl') ?? '';
+    try {
+      const front = new URL(frontendUrl);
+      allowedOrigins.add(front.origin);
+      const host = front.hostname.startsWith('www.') ? front.hostname.slice(4) : `www.${front.hostname}`;
+      allowedOrigins.add(`${front.protocol}//${host}${front.port ? `:${front.port}` : ''}`);
+    } catch {
+      // No FRONTEND_URL configured: only the fallback is safe.
+    }
+    if (process.env.NODE_ENV !== 'production') {
+      allowedOrigins.add('http://localhost:3000');
+      allowedOrigins.add('http://localhost:3001');
+    }
+
+    if (allowedOrigins.has(url.origin)) return candidate;
+    this.logger.warn(`Rejected checkout redirect to ${url.origin}; using the default page`);
+    return fallback;
+  }
+
+  /** What a plan costs in `currency` right now: admin override first, then live FX. */
+  private async expectedPlanAmountMajor(plan: SubscriptionPlan, currency: string): Promise<number> {
+    const override = await this.knex('subscription_plan_prices')
+      .where({ plan_id: plan.id, currency, is_active: true })
+      .first();
+    if (override?.amount_override_cents != null) {
+      return override.amount_override_cents / 100;
+    }
+    const rate = currency === 'USD' ? 1 : await this.fxService.getRate('USD', currency);
+    return this.fxService.convertFromUsdCents(plan.amount_cents, currency, rate) / 100;
+  }
+
   private async createFlutterwaveCheckout(params: {
     userId: string;
     email: string;
@@ -378,19 +461,8 @@ export class PaymentService {
 
     const plan = await this.getPlanByBillingCycle(billingCycle, planType);
 
-    // Check for admin override first, then fall back to live FX rate
-    const override = await this.knex('subscription_plan_prices')
-      .where({ plan_id: plan.id, currency, is_active: true })
-      .first();
-
-    let amountMajorUnits: number;
-    if (override?.amount_override_cents != null) {
-      amountMajorUnits = override.amount_override_cents / 100;
-    } else {
-      const rate = await this.fxService.getRate('USD', currency);
-      const amountCents = this.fxService.convertFromUsdCents(plan.amount_cents, currency, rate);
-      amountMajorUnits = amountCents / 100;
-    }
+    // Admin override first, then live FX rate
+    const amountMajorUnits = await this.expectedPlanAmountMajor(plan, currency);
 
     const txRef = `cognix-${userId}-${billingCycle}-${Date.now()}`;
 
@@ -454,6 +526,29 @@ export class PaymentService {
       return;
     }
 
+    // The verified transaction must actually pay for the plan it claims. Meta is
+    // set by whoever created the charge, so without this a token payment carrying
+    // crafted meta would unlock a paid tier.
+    let plan: SubscriptionPlan;
+    try {
+      plan = await this.getPlanByBillingCycle(billingCycle as BillingCycle, planType);
+    } catch {
+      this.logger.warn(`Flutterwave charge for unknown plan ${planType}/${billingCycle}: txRef=${data.tx_ref}`);
+      return;
+    }
+    const paidCurrency = String(verified.currency ?? '').toUpperCase();
+    const expectedAmount = await this.expectedPlanAmountMajor(plan, paidCurrency);
+    if (!paidCurrency || !(Number(verified.amount) >= expectedAmount * FLUTTERWAVE_MIN_AMOUNT_RATIO)) {
+      this.errorLogService?.log({
+        source: 'payment',
+        code: 'flutterwave_amount_mismatch',
+        message: `Flutterwave charge ${data.id} paid ${verified.amount} ${paidCurrency}, expected ${expectedAmount} for ${planType}/${billingCycle}`,
+        severity: 'critical',
+        context: { userId, txRef: data.tx_ref },
+      });
+      return;
+    }
+
     const user = await this.knex('users').where('id', userId).first();
     if (!user) {
       this.logger.warn(`Flutterwave charge: no user found for userId=${userId}`);
@@ -488,9 +583,7 @@ export class PaymentService {
         updated_at: new Date(),
       });
 
-    await this.knex('users')
-      .where('id', userId)
-      .update({ subscription_tier: planType, updated_at: new Date() });
+    await this.entitlementsService.recomputeUserTier(userId);
 
     this.logger.log(
       `Flutterwave subscription activated: user=${userId} plan=${planType} billingCycle=${billingCycle} periodEnd=${periodEnd.toISOString()}`,
@@ -585,7 +678,11 @@ export class PaymentService {
   async getUserSubscription(userId: string) {
     return this.knex('subscriptions')
       .where({ user_id: userId })
-      .whereIn('status', ['active', 'trialing', 'past_due'])
+      .whereIn('status', [...LIVE_SUBSCRIPTION_STATUSES])
+      // Same rule as EntitlementsService: rows no provider renews end at their period end.
+      .where((q: Knex.QueryBuilder) =>
+        q.where('stripe_subscription_id', 'like', 'sub\\_%').orWhere('current_period_end', '>', new Date()),
+      )
       .orderBy('created_at', 'desc')
       .first();
   }
@@ -698,10 +795,16 @@ export class PaymentService {
     return { invoices, subscription };
   }
 
+  /**
+   * Cancels at the end of the paid period: the user keeps access until
+   * current_period_end and Stripe sends customer.subscription.deleted then,
+   * which is what downgrades them. Rows no provider renews (Flutterwave,
+   * admin grants) simply stop at their period end already.
+   */
   async cancelSubscription(
     userId: string,
     subscriptionId: string,
-  ): Promise<{ canceled: boolean }> {
+  ): Promise<{ canceled: boolean; cancelAtPeriodEnd: boolean; accessUntil: Date | null }> {
     const sub = await this.knex('subscriptions')
       .where({ stripe_subscription_id: subscriptionId, user_id: userId })
       .first();
@@ -710,36 +813,34 @@ export class PaymentService {
       throw new NotFoundException('Subscription not found');
     }
 
-    try {
-      await this.stripe.subscriptions.cancel(subscriptionId);
-    } catch (err) {
-      // "No such subscription" — Stripe has no record of it (already
-      // canceled/deleted directly in the Stripe dashboard, or the ID is
-      // stale from a test/live key mismatch — same class of drift
-      // getOrCreateStripeCustomer and syncSubscriptionFromStripe already
-      // guard against elsewhere in this file). Previously this threw
-      // straight through as an uncaught 500: the user had no live Stripe
-      // subscription (so no actual billing), yet our own DB still showed
-      // them as active, and every retry of "Cancel" failed the same way —
-      // no path forward for the user at all. Since Stripe itself confirms
-      // nothing is left to cancel, treat it the same as a successful
-      // cancellation instead of blocking on it.
-      if ((err as any).code !== 'resource_missing') throw err;
-      this.logger.warn(
-        `cancelSubscription: Stripe has no record of ${subscriptionId} (user ${userId}) — treating as already canceled`,
-      );
+    const isStripe = typeof subscriptionId === 'string' && subscriptionId.startsWith('sub_');
+    let accessUntil: Date | null = sub.current_period_end ? new Date(sub.current_period_end) : null;
+
+    if (isStripe) {
+      try {
+        const updated = await this.stripe.subscriptions.update(subscriptionId, { cancel_at_period_end: true });
+        accessUntil = new Date(updated.current_period_end * 1000);
+      } catch (err) {
+        // "No such subscription": Stripe has no record of it (deleted in the
+        // dashboard, or a test/live key mismatch). Nothing is left to bill, so
+        // end it here instead of failing every retry of Cancel.
+        if ((err as any).code !== 'resource_missing') throw err;
+        this.logger.warn(
+          `cancelSubscription: Stripe has no record of ${subscriptionId} (user ${userId}) — treating as already canceled`,
+        );
+        await this.knex('subscriptions')
+          .where('stripe_subscription_id', subscriptionId)
+          .update({ status: 'canceled', canceled_at: new Date(), updated_at: new Date() });
+        await this.entitlementsService.recomputeUserTier(userId);
+        return { canceled: true, cancelAtPeriodEnd: false, accessUntil: null };
+      }
     }
 
     await this.knex('subscriptions')
       .where('stripe_subscription_id', subscriptionId)
-      .update({ status: 'canceled', canceled_at: new Date(), updated_at: new Date() });
+      .update({ cancel_at_period_end: true, canceled_at: new Date(), updated_at: new Date() });
 
-    // Downgrade immediately — don't wait for the webhook
-    await this.knex('users')
-      .where('id', userId)
-      .update({ subscription_tier: 'free', updated_at: new Date() });
-
-    return { canceled: true };
+    return { canceled: true, cancelAtPeriodEnd: true, accessUntil };
   }
 
   // ── Webhook ───────────────────────────────────────────────────────────────────
@@ -758,6 +859,14 @@ export class PaymentService {
       event = this.stripe.webhooks.constructEvent(payload, signature, webhookSecret ?? '');
     } catch (err) {
       this.logger.error(`Webhook signature verification failed: ${(err as Error).message}`);
+      // Usually a rotated or wrong STRIPE_WEBHOOK_SECRET, which silently stops
+      // every activation, so it alerts rather than just logging.
+      this.errorLogService?.log({
+        source: 'payment',
+        code: 'stripe_webhook_signature_failed',
+        message: (err as Error).message,
+        severity: 'error',
+      });
       throw new BadRequestException('Webhook signature verification failed');
     }
 
@@ -829,6 +938,7 @@ export class PaymentService {
         billing_cycle: billingCycle ?? null,
         plan_type: resolvedPlanType,
         status: subscription.status,
+        cancel_at_period_end: Boolean(subscription.cancel_at_period_end),
         current_period_start: new Date(subscription.current_period_start * 1000),
         current_period_end: new Date(subscription.current_period_end * 1000),
       })
@@ -836,14 +946,13 @@ export class PaymentService {
       .merge({
         status: subscription.status,
         plan_type: resolvedPlanType,
+        cancel_at_period_end: Boolean(subscription.cancel_at_period_end),
         current_period_start: new Date(subscription.current_period_start * 1000),
         current_period_end: new Date(subscription.current_period_end * 1000),
         updated_at: new Date(),
       });
 
-    await this.knex('users')
-      .where('id', userId)
-      .update({ subscription_tier: resolvedPlanType, updated_at: new Date() });
+    await this.entitlementsService.recomputeUserTier(userId);
 
     this.logger.log(`Subscription activated for user ${userId} (plan=${resolvedPlanType}) via checkout session ${session.id}`);
   }
@@ -906,8 +1015,6 @@ export class PaymentService {
       );
     }
 
-    const isActive = subscription.status === 'active' || subscription.status === 'trialing';
-
     await this.knex('subscriptions')
       .insert({
         user_id: user.id,
@@ -916,6 +1023,7 @@ export class PaymentService {
         billing_cycle: billingCycle,
         plan_type: planType,
         status: subscription.status,
+        cancel_at_period_end: Boolean(subscription.cancel_at_period_end),
         current_period_start: new Date(subscription.current_period_start * 1000),
         current_period_end: new Date(subscription.current_period_end * 1000),
       })
@@ -923,18 +1031,17 @@ export class PaymentService {
       .merge({
         status: subscription.status,
         plan_type: planType,
+        cancel_at_period_end: Boolean(subscription.cancel_at_period_end),
         current_period_start: new Date(subscription.current_period_start * 1000),
         current_period_end: new Date(subscription.current_period_end * 1000),
         updated_at: new Date(),
       });
 
-    await this.knex('users')
-      .where('id', user.id)
-      .update({ subscription_tier: isActive ? planType : 'free', updated_at: new Date() });
+    // Tier comes from all of the user's live subscriptions, not just this one,
+    // so a late event about an old subscription cannot downgrade a newer one.
+    const tier = await this.entitlementsService.recomputeUserTier(user.id);
 
-    this.logger.log(
-      `syncSubscription: user ${user.id} → tier=${isActive ? planType : 'free'}, sub=${subscription.id} upserted`,
-    );
+    this.logger.log(`syncSubscription: user ${user.id} → tier=${tier}, sub=${subscription.id} (${subscription.status}) upserted`);
   }
 
   private async handleSubscriptionDeleted(subscription: Stripe.Subscription): Promise<void> {
@@ -947,9 +1054,7 @@ export class PaymentService {
       .first();
 
     if (sub) {
-      await this.knex('users')
-        .where('id', sub.user_id)
-        .update({ subscription_tier: 'free', updated_at: new Date() });
+      await this.entitlementsService.recomputeUserTier(sub.user_id);
     }
   }
 
@@ -964,6 +1069,12 @@ export class PaymentService {
     await this.syncSubscription(subscription);
   }
 
+  /**
+   * The user keeps access while Stripe retries the card (status past_due counts
+   * as live). Stripe ends the subscription, or marks it unpaid, once its retry
+   * schedule runs out, and that event is what downgrades them. Here we record
+   * the failure, alert, and tell the user to update their card.
+   */
   private async handlePaymentFailed(invoice: Stripe.Invoice): Promise<void> {
     this.logger.warn(`Payment failed for invoice ${invoice.id}`);
     if (!invoice.subscription) return;
@@ -979,10 +1090,37 @@ export class PaymentService {
       .where('stripe_subscription_id', subscriptionId)
       .first();
 
-    if (sub) {
-      await this.knex('users')
-        .where('id', sub.user_id)
-        .update({ subscription_tier: 'free', updated_at: new Date() });
-    }
+    this.errorLogService?.log({
+      source: 'payment',
+      code: 'stripe_payment_failed',
+      message: `Invoice ${invoice.id} payment failed (attempt ${invoice.attempt_count ?? '?'})`,
+      severity: 'warn',
+      context: { userId: sub?.user_id ?? null, subscriptionId, attemptCount: invoice.attempt_count ?? null },
+    });
+
+    if (!sub) return;
+
+    // First failure only: Stripe retries several times and each retry fires this event again.
+    if ((invoice.attempt_count ?? 1) > 1 || !this.emailService) return;
+    const user = await this.knex('users').where('id', sub.user_id).first();
+    if (!user?.email) return;
+    const frontendUrl = this.configService.get<string>('app.frontendUrl') ?? '';
+    const updateUrl = invoice.hosted_invoice_url ?? `${frontendUrl}/settings`;
+    this.emailService
+      .sendEmail({
+        to: user.email,
+        subject: 'Your CognIX payment did not go through',
+        html: `
+          <div style="font-family: Arial, sans-serif; padding: 20px; color: #333; max-width: 560px;">
+            <h2 style="margin-top:0;">We could not take your subscription payment</h2>
+            <p>Hi ${user.name ? String(user.name).replace(/[<>&"]/g, '') : 'there'},</p>
+            <p>Your card was declined for your CognIX subscription. Your plan stays active while we retry the payment over the next few days.</p>
+            <p>To avoid losing access, please update your payment method or pay the invoice now.</p>
+            <p><a href="${updateUrl}" style="display:inline-block;background:#4f46e5;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;">Pay invoice</a></p>
+            <p style="color:#666;font-size:12px;">If you have already updated your card, you can ignore this email.</p>
+          </div>
+        `,
+      })
+      .catch((err) => this.logger.error(`Payment failed email not sent for user ${sub.user_id}: ${describeError(err)}`));
   }
 }
