@@ -1,10 +1,13 @@
-import { BadRequestException, Body, Controller, Post, UploadedFile, UseInterceptors } from "@nestjs/common";
+import { Controller, Post, UploadedFile, UseGuards, UseInterceptors } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
 import { UploadFolder, UploadService } from "./upload.service";
-import { CurrentUser } from "@/common";
+import { CurrentUser, JwtAuthGuard } from "@/common";
 
 
+// Signed-in users only: without the guard anyone could host files on our
+// Cloudinary account (and userId below was always undefined).
 @Controller('uploads')
+@UseGuards(JwtAuthGuard)
 export class UploadController {
   constructor(private readonly uploadService: UploadService) {}
 
@@ -14,10 +17,6 @@ export class UploadController {
     @CurrentUser('id') userId: string,
     @UploadedFile() file: Express.Multer.File,
   ) {
-    // if (!userId) {
-    //   throw new BadRequestException('User not authenticated');
-    // }
-
     const result = await this.uploadService.uploadFile(file, UploadFolder.FILES, 'auto');
 
     return {

@@ -58,17 +58,19 @@ function createFakeKnex(opts: {
   return { knexLike, updateCalls, insertCalls };
 }
 
-function createService(knexLike: any) {
+function createService(knexLike: any, entitlementsService: any = { recomputeUserTier: jest.fn().mockResolvedValue('standard') }) {
   const configService = { get: jest.fn().mockReturnValue(undefined) } as any;
-  return new PaymentService(
+  const service = new PaymentService(
     configService,
     knexLike,
     {} as any, // geoService
     {} as any, // fxService
     {} as any, // flutterwaveService
-    {} as any, // entitlementsService
+    entitlementsService,
     {} as any, // usageService
   ) as any;
+  service.__entitlements = entitlementsService;
+  return service;
 }
 
 function fakeStripeSubscription(overrides: Partial<any> = {}) {
@@ -99,8 +101,7 @@ describe('PaymentService.syncSubscription — metadata.userId fallback', () => {
     expect(backfill).toBeTruthy();
 
     // Tier activation still happens for the recovered user.
-    const tierUpdate = updateCalls.find((c) => c.data.subscription_tier === 'standard');
-    expect(tierUpdate).toBeTruthy();
+    expect(service.__entitlements.recomputeUserTier).toHaveBeenCalledWith('user-1');
   });
 
   it('still no-ops (no crash, no write) when neither stripe_customer_id nor metadata.userId resolve a user', async () => {
@@ -113,6 +114,7 @@ describe('PaymentService.syncSubscription — metadata.userId fallback', () => {
     await service.syncSubscription(fakeStripeSubscription({ metadata: {} }));
 
     expect(updateCalls).toHaveLength(0);
+    expect(service.__entitlements.recomputeUserTier).not.toHaveBeenCalled();
   });
 
   it('uses the stripe_customer_id match directly when it succeeds, without touching the metadata fallback', async () => {
@@ -125,7 +127,6 @@ describe('PaymentService.syncSubscription — metadata.userId fallback', () => {
 
     const backfill = updateCalls.find((c) => c.data.stripe_customer_id);
     expect(backfill).toBeUndefined(); // no backfill needed — already matched directly
-    const tierUpdate = updateCalls.find((c) => c.data.subscription_tier === 'standard');
-    expect(tierUpdate).toBeTruthy();
+    expect(service.__entitlements.recomputeUserTier).toHaveBeenCalledWith('user-2');
   });
 });
