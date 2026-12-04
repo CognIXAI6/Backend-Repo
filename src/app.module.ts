@@ -50,6 +50,7 @@ import { AdminModule } from './modules/admin/admin.module';
 import { DocumentModule } from './modules/documents/document.module';
 import { PushNotificationModule } from './modules/notifications/push-notification.module';
 import { EntitlementsModule } from './modules/entitlements/entitlements.module';
+import { OpsMonitorModule } from './modules/ops-monitor/ops-monitor.module';
 
 @Module({
   imports: [
@@ -95,6 +96,7 @@ import { EntitlementsModule } from './modules/entitlements/entitlements.module';
     AdminModule,
     DocumentModule,
     PushNotificationModule,
+    OpsMonitorModule,
   ],
   providers: [
     {
