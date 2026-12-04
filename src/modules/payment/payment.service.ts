@@ -389,7 +389,7 @@ export class PaymentService {
   /**
    * Checkout redirect targets come from the client, so only our own web
    * origins (FRONTEND_URL with and without www, localhost in development) and
-   * the app's own URL schemes (PAYMENT_REDIRECT_SCHEMES, default "cognix") are
+   * the app's own URL schemes (PAYMENT_REDIRECT_SCHEMES, default "cognixai") are
    * honoured. Anything else falls back to the default page, so a crafted link
    * cannot send a paying user to a lookalike site after Stripe.
    */
@@ -402,7 +402,7 @@ export class PaymentService {
       return fallback;
     }
 
-    const schemes = (this.configService.get<string>('PAYMENT_REDIRECT_SCHEMES') ?? 'cognix')
+    const schemes = (this.configService.get<string>('PAYMENT_REDIRECT_SCHEMES') ?? 'cognixai')
       .split(',')
       .map((v) => v.trim().toLowerCase().replace(/:$/, ''))
       .filter(Boolean);

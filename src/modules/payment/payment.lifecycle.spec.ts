@@ -62,7 +62,8 @@ describe('PaymentService.safeRedirectUrl', () => {
   it.each([
     ['https://www.cognix.ai/payment/success?x=1', true],
     ['https://cognix.ai/payment/success', true],
-    ['cognix://payment/success', true],
+    ['cognixai://payment/success', true],
+    ['otherapp://payment/success', false],
     ['https://evil.example/phish', false],
     ['https://www.cognix.ai.evil.example/x', false],
     ['javascript:alert(1)', false],
