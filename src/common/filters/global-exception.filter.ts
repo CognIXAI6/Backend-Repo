@@ -77,7 +77,12 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         scope.setContext('request', {
           method: request.method,
           url: request.url,
-          body: request.body,
+          // Keys only: bodies carry OTP codes, refresh tokens and chat text,
+          // none of which belongs in a third-party error tracker.
+          bodyKeys:
+            request.body && typeof request.body === 'object' && !Buffer.isBuffer(request.body)
+              ? Object.keys(request.body).slice(0, 50)
+              : undefined,
           durationMs,
         });
         Sentry.captureException(exception);

@@ -1,15 +1,16 @@
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { ErrorLogService } from './error-log.service';
-import { JwtAuthGuard } from '@/common';
+import { AdminGuard } from '@/modules/admin/admin.guard';
 
 /**
  * GET /admin/logs        — paginated error log
  * GET /admin/logs/stats  — error frequency breakdown by code/source
  *
- * Protected by JWT. In a production setup you'd add an admin-role guard here.
+ * Admin console only. These rows carry internal error text and user/session ids,
+ * so a normal user token is not enough (it used to be).
  */
 @Controller('admin/logs')
-@UseGuards(JwtAuthGuard)
+@UseGuards(AdminGuard)
 export class ErrorLogController {
   constructor(private readonly errorLogService: ErrorLogService) {}
 
