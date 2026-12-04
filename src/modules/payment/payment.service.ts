@@ -431,7 +431,7 @@ export class PaymentService {
     }
 
     if (allowedOrigins.has(url.origin)) return candidate;
-    this.logger.warn(`Rejected checkout redirect to ${url.origin}; using the default page`);
+    this.logger.warn("Rejected a checkout redirect outside the allowed origins; using the default page");
     return fallback;
   }
 
