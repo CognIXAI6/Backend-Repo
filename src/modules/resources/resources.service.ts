@@ -3,6 +3,7 @@ import { Knex } from 'knex';
 import { KNEX_CONNECTION } from '@/database/database.module';
 import { UploadService, UploadFolder } from '@/modules/upload/upload.service';
 import { CreateResourceDto, UpdateResourceDto, ResourceQueryDto, ResourceType } from './dto/resources.dto';
+import { ResourceContentService } from './resource-content.service';
 
 // ─── File validation constants ─────────────────────────────────────────────────
 
@@ -70,6 +71,7 @@ export class ResourcesService {
   constructor(
     @Inject(KNEX_CONNECTION) private knex: Knex,
     private uploadService: UploadService,
+    private resourceContent: ResourceContentService,
   ) {}
 
   // ── Create ──────────────────────────────────────────────────────────────────
@@ -114,7 +116,7 @@ export class ResourcesService {
       mimeType = file.mimetype;
     }
 
-    return this.knex.transaction(async (trx) => {
+    const created = await this.knex.transaction(async (trx) => {
       const [resource] = await trx('resources')
         .insert({
           user_id: userId,
@@ -140,6 +142,15 @@ export class ResourcesService {
       const conversationsByResource = await this.loadConversationsForResources([resource.id], trx);
       return this.formatResource(resource, conversationsByResource[resource.id] ?? []);
     });
+
+    // Extract the text the assistant reads when this resource is tagged to a chat.
+    // In the background: a large PDF must not hold up the upload response.
+    if (file && mimeType) {
+      void this.resourceContent.storeExtractedText(created.id, file.buffer, mimeType, fileName ?? dto.title);
+    } else if (dto.type === ResourceType.LINK) {
+      void this.resourceContent.ensureExtracted([created.id], 60_000);
+    }
+    return created;
   }
 
   // ── List ────────────────────────────────────────────────────────────────────
@@ -230,6 +241,10 @@ export class ResourcesService {
 
       const conversationsByResource = await this.loadConversationsForResources([resourceId], trx);
       return this.formatResource(updated, conversationsByResource[resourceId] ?? []);
+    }).then((result) => {
+      // Tagging a resource to a chat: make sure its text is ready for the assistant.
+      if (dto.conversationIds?.length) void this.resourceContent.ensureExtracted([resourceId], 60_000);
+      return result;
     });
   }
 

@@ -616,6 +616,8 @@ describe('VoiceGateway auto-generated conversation summary', () => {
     const conversationService = {
       getUnsummarizedMessages: jest.fn().mockResolvedValue([]),
       getSummaryParts: jest.fn().mockResolvedValue([]),
+      // Long enough to qualify for a summary document (the minimum is 2 minutes).
+      getRecordedMsSinceLastSummary: jest.fn().mockResolvedValue(5 * 60_000),
       addSummaryPart: jest.fn().mockResolvedValue(undefined),
       setSummaryStatus: jest.fn().mockResolvedValue(undefined),
       claimSummaryGeneration: jest.fn().mockResolvedValue(true),
@@ -1144,6 +1146,65 @@ describe('VoiceGateway auto-generated conversation summary', () => {
       expect(conversationService.setSummaryStatus).not.toHaveBeenCalledWith(session.conversationId, session.userId, 'skipped', expect.anything());
       expect(documentService.generateSummaryReport).toHaveBeenCalled();
       expect(conversationService.setSummaryStatus).toHaveBeenLastCalledWith(session.conversationId, session.userId, 'ready', { documentId: 'doc-2' });
+    });
+
+    describe('documents come only from recordings longer than 2 minutes', () => {
+      it('a typed-only conversation (no recording) never gets a summary document', async () => {
+        const { gateway, conversationService, claudeService, documentService } = createSummaryGateway();
+        withHistory(conversationService, [
+          { role: 'user', content: 'What is a load path?' },
+          { role: 'assistant', content: 'The route a load takes to the foundations.' },
+        ]);
+        conversationService.getRecordedMsSinceLastSummary.mockResolvedValue(0);
+        const session = createFakeSession({ entitlements });
+
+        await gateway.autoGenerateConversationSummary(createFakeClient('sock-1'), session);
+
+        expect(claudeService.generateConversationSummaryDocument).not.toHaveBeenCalled();
+        expect(documentService.generateSummaryReport).not.toHaveBeenCalled();
+        expect(conversationService.setSummaryStatus).toHaveBeenLastCalledWith(
+          session.conversationId, session.userId, 'skipped', { skipReason: 'recording_too_short' },
+        );
+      });
+
+      it('a recording of 1 minute 59 seconds does not get one either', async () => {
+        const { gateway, conversationService, documentService } = createSummaryGateway();
+        withHistory(conversationService, [{ role: 'user', content: 'Short recorded note about the site visit.' }]);
+        conversationService.getRecordedMsSinceLastSummary.mockResolvedValue(119_000);
+        const session = createFakeSession({ entitlements });
+
+        await gateway.autoGenerateConversationSummary(createFakeClient('sock-1'), session);
+
+        expect(documentService.generateSummaryReport).not.toHaveBeenCalled();
+      });
+
+      it('a conversation that already has a summary stays ready when the new part is too short', async () => {
+        const { gateway, conversationService, documentService } = createSummaryGateway();
+        withHistory(conversationService, [{ role: 'user', content: 'One more typed question.' }]);
+        conversationService.getRecordedMsSinceLastSummary.mockResolvedValue(0);
+        conversationService.getSummaryParts.mockResolvedValue([{ id: 'p1' }]);
+        const session = createFakeSession({ entitlements });
+
+        await gateway.autoGenerateConversationSummary(createFakeClient('sock-1'), session);
+
+        expect(documentService.generateSummaryReport).not.toHaveBeenCalled();
+        expect(conversationService.setSummaryStatus).toHaveBeenLastCalledWith(session.conversationId, session.userId, 'ready', {});
+      });
+
+      it('counts the audio this live session streamed when the stored timing lags behind', async () => {
+        const { gateway, conversationService, claudeService, documentService } = createSummaryGateway();
+        withHistory(conversationService, [{ role: 'user', content: 'A long recorded meeting about the bridge.' }]);
+        conversationService.getRecordedMsSinceLastSummary.mockResolvedValue(30_000);
+        claudeService.generateConversationSummaryDocument.mockResolvedValue({
+          title: 'Bridge meeting', topic: 'Design', sections: [{ heading: 'Summary', content: 'Discussed the bridge.' }],
+        });
+        documentService.generateSummaryReport.mockResolvedValue({ docId: 'doc-9', downloadUrl: 'https://example.com/doc-9' });
+        const session = createFakeSession({ entitlements, audioCapturedMs: 125_000 });
+
+        await gateway.autoGenerateConversationSummary(createFakeClient('sock-1'), session);
+
+        expect(documentService.generateSummaryReport).toHaveBeenCalled();
+      });
     });
 
     it('omits Action Points entirely when the model omits Follow-up Actions, instead of a placeholder section', async () => {

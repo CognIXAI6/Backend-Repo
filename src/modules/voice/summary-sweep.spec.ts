@@ -89,7 +89,7 @@ describe('VoiceGateway owed summary sweep', () => {
     const cs = conv([], {});
     const gw = gatewayWith(cs);
     const client = { id: 'sock', emit: jest.fn() } as any;
-    const session: any = { conversationId: 'c1', userId: 'u1', isGuest: false, traceId: 't' };
+    const session: any = { conversationId: 'c1', userId: 'u1', isGuest: false, traceId: 't', receivedAudio: true };
     gw.sessions.set('sock', session);
     const order: string[] = [];
     cs.requestSummary.mockImplementation(async () => { order.push('owed'); return true; });
@@ -102,5 +102,22 @@ describe('VoiceGateway owed summary sweep', () => {
     expect(order).toEqual(['owed', 'drain']);
     const ended = client.emit.mock.calls.find((c: any[]) => c[0] === 'session:ended')[1];
     expect(ended.summaryRequested).toBe(true);
+  });
+
+  it('a typed-only session (no recorded audio) never owes a summary and says none is coming', async () => {
+    const cs = conv([], {});
+    const gw = gatewayWith(cs);
+    const client = { id: 'sock', emit: jest.fn() } as any;
+    const session: any = { conversationId: 'c1', userId: 'u1', isGuest: false, traceId: 't' };
+    gw.sessions.set('sock', session);
+    jest.spyOn(gw, 'drainSessionTurns').mockResolvedValue({ complete: true });
+    jest.spyOn(gw, 'finalizeSessionOnExit').mockResolvedValue(undefined);
+    jest.spyOn(gw, 'cleanupSession').mockImplementation(() => undefined);
+    jest.spyOn(gw, 'logLifecycle').mockImplementation(() => undefined);
+    jest.spyOn(gw, 'correlation').mockReturnValue({});
+    await gw.handleSessionEnd(client);
+    expect(cs.requestSummary).not.toHaveBeenCalled();
+    const ended = client.emit.mock.calls.find((c: any[]) => c[0] === 'session:ended')[1];
+    expect(ended.summaryRequested).toBe(false);
   });
 });
