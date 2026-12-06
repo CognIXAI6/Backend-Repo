@@ -1,4 +1,5 @@
-import { Injectable, Logger, NotFoundException, Inject } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, Inject, Optional } from '@nestjs/common';
+import { ResourceContentService } from '@/modules/resources/resource-content.service';
 import { ConfigService } from '@nestjs/config';
 import { Knex } from 'knex';
 import { fetchTimingDetail, fetchTimingSummaries } from './recording-timing.service';
@@ -214,6 +215,7 @@ export class ConversationService {
   constructor(
     @Inject('KNEX_CONNECTION') private readonly knex: Knex,
     private readonly configService: ConfigService,
+    @Optional() private readonly resourceContent?: ResourceContentService,
   ) {}
 
   // ── Create ──────────────────────────────────────────────────────────────────
@@ -588,6 +590,39 @@ export class ConversationService {
       [conversationId, userId, conversationId],
     );
     return (result?.rows ?? []) as ConversationMessage[];
+  }
+
+  /**
+   * Recorded audio (ms) in this conversation since its last summarised part. Before the
+   * first summary that is every recording session's captured time. After it, only the
+   * captured intervals that fall after the summary's cut-off count, so a recording that
+   * was already summarised is never counted again. Typed-only chat has no recording
+   * sessions and returns 0.
+   */
+  async getRecordedMsSinceLastSummary(conversationId: string, userId: string): Promise<number> {
+    const result = await this.knex.raw(
+      `WITH cutoff AS (
+         SELECT MAX(p.covers_to) AS t FROM conversation_summary_parts p WHERE p.conversation_id = ?
+       )
+       SELECT COALESCE(SUM(
+                CASE
+                  WHEN c.t IS NULL THEN s.captured_ms
+                  ELSE (
+                    SELECT COALESCE(SUM(GREATEST(0,
+                             (iv->>'endMs')::numeric
+                             - GREATEST((iv->>'startMs')::numeric, EXTRACT(EPOCH FROM (c.t - s.started_at)) * 1000))), 0)
+                      FROM jsonb_array_elements(
+                             CASE WHEN jsonb_typeof(s.intervals) = 'array' THEN s.intervals ELSE '[]'::jsonb END) iv
+                  )
+                END), 0)::bigint AS total
+         FROM conversation_recording_sessions s
+         CROSS JOIN cutoff c
+        WHERE s.conversation_id = ?
+          AND s.user_id = ?
+          AND (c.t IS NULL OR COALESCE(s.ended_at, s.updated_at) > c.t)`,
+      [conversationId, conversationId, userId],
+    );
+    return Number(result?.rows?.[0]?.total ?? 0);
   }
 
   async getSummaryParts(conversationId: string, userId: string): Promise<ConversationSummaryPart[]> {
@@ -1092,15 +1127,26 @@ export class ConversationService {
       .select('filename', 'content_markdown');
 
     // ── 2. Resources explicitly tagged to this conversation ──────────────────
-    const taggedResources: { id: string; title: string; extracted_content: string }[] = await this.knex('resources')
-      .join('resource_conversations', 'resources.id', 'resource_conversations.resource_id')
-      .where('resource_conversations.conversation_id', conversationId)
-      .whereNotNull('resources.extracted_content')
-      .whereRaw("resources.extracted_content <> ''")
-      .orderBy('resource_conversations.created_at', 'asc')
-      .select('resources.id', 'resources.title', 'resources.extracted_content');
+    // Every tagged resource is listed, so the assistant knows what the user means by
+    // name. One whose text was never extracted (uploaded before extraction existed,
+    // or tagged moments ago) is read now, bounded so a slow file can't stall the turn.
+    const loadTagged = (): Promise<{ id: string; title: string; type: string; extracted_content: string | null }[]> =>
+      this.knex('resources')
+        .join('resource_conversations', 'resources.id', 'resource_conversations.resource_id')
+        .where('resource_conversations.conversation_id', conversationId)
+        .where('resources.user_id', userId)
+        .orderBy('resource_conversations.created_at', 'asc')
+        .select('resources.id', 'resources.title', 'resources.type', 'resources.extracted_content');
+    let allTagged = await loadTagged();
+    const unread = allTagged.filter((r) => !r.extracted_content).map((r) => r.id);
+    if (unread.length > 0 && this.resourceContent) {
+      await this.resourceContent.ensureExtracted(unread, 15_000);
+      allTagged = await loadTagged();
+    }
+    const taggedResources = allTagged.filter((r) => r.extracted_content) as { id: string; title: string; extracted_content: string }[];
+    const unreadableResources = allTagged.filter((r) => !r.extracted_content);
 
-    const taggedResourceIds = taggedResources.map((r) => r.id);
+    const taggedResourceIds = allTagged.map((r) => r.id);
 
     // ── 3. Field resources (Resources-tab uploads, matched by professional field) ──
     // Look up the field that this conversation belongs to so we only pull
@@ -1129,6 +1175,10 @@ export class ConversationService {
       ),
       ...taggedResources.map((r) =>
         `=== TAGGED RESOURCE: ${r.title} ===\n\n${r.extracted_content}\n\n=== END OF RESOURCE ===`,
+      ),
+      ...unreadableResources.map((r) =>
+        `=== TAGGED RESOURCE: ${r.title} ===\n\n(The user tagged this ${r.type} to the conversation, but its content could not be read. ` +
+        `If they ask about it, say you could not open this file and suggest uploading it as a PDF, Word or text file.)\n\n=== END OF RESOURCE ===`,
       ),
       ...fieldResources.map((r) =>
         `=== FIELD RESOURCE: ${r.title} ===\n\n${r.extracted_content}\n\n=== END OF RESOURCE ===`,

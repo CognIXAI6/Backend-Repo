@@ -22,6 +22,7 @@ import type { UsageService } from '@/modules/entitlements/usage.service';
 import type { DocumentQuota } from '@/modules/entitlements/document-quota';
 import { buildCombinedSummary } from '../utils/combined-summary.util';
 import { describeError } from '@/common/utils/log-safe.util';
+import { MIN_RECORDING_MS_FOR_SUMMARY } from '../constants/summary-rules.constant';
 import { SummaryEmailReason, classifyEmailError } from '../utils/summary-email-status.util';
 import { buildStoredSessionData, buildSummaryReport, buildTranscriptItems, withSourceTranscripts } from '../utils/summary-report.util';
 import { ContextCoverage, ContextPlan, SUMMARY_CONTEXT_BOUNDS, planSummaryContext, raceDeadline } from '../utils/summary-context.util';
@@ -122,6 +123,8 @@ export class ConversationSummaryRunner {
 
   /** Durable record that this conversation is owed a summary; never blocks or throws. */
   async markSummaryOwed(session: ActiveSession): Promise<void> {
+    // Only a session that recorded audio can owe a summary. Typed-only chat never does.
+    if (!session.receivedAudio) return;
     try {
       await this.d.conversationService.requestSummary(session.conversationId, session.userId);
     } catch (err) {
@@ -328,6 +331,22 @@ export class ConversationSummaryRunner {
       }
       return; // nothing was said — genuinely nothing to summarize
     }
+    // Documents come only from recordings longer than 2 minutes. Typed chat and short
+    // recordings never produce one; their messages stay unsummarised, so a later long
+    // recording in this conversation still covers them.
+    const recordedMs = await this.recordedMsForSummary(session);
+    if (recordedMs < MIN_RECORDING_MS_FOR_SUMMARY) {
+      const priorParts = await this.d.conversationService.getSummaryParts(session.conversationId, session.userId);
+      await this.d.conversationService.setSummaryStatus(
+        session.conversationId,
+        session.userId,
+        priorParts.length > 0 ? 'ready' : 'skipped',
+        priorParts.length > 0 ? {} : { skipReason: 'recording_too_short' },
+      );
+      this.d.logger.log(`Auto-summary skipped for ${session.conversationId}: ${Math.round(recordedMs / 1000)}s recorded, under the 2 minute minimum`);
+      return;
+    }
+
     // Deliberately no minimum word count beyond that: a short conversation
     // still gets a real summary, just a short, honest one — generateConversationSummaryDocument
     // writes "Summary" unconditionally and only includes Key Insights/Follow-up
@@ -463,6 +482,17 @@ export class ConversationSummaryRunner {
       client.emit('document:failed', { title: combined.title, reason: "We couldn't generate your conversation summary.", auto: true });
       throw err;
     }
+  }
+
+  /** The larger of the stored recording time and what this live socket streamed. */
+  private async recordedMsForSummary(session: ActiveSession): Promise<number> {
+    const stored = await this.d.conversationService
+      .getRecordedMsSinceLastSummary(session.conversationId, session.userId)
+      .catch((err) => {
+        this.d.logger.warn(`Recording time unavailable for ${session.conversationId}: ${describeError(err)}`);
+        return 0;
+      });
+    return Math.max(stored, session.audioCapturedMs ?? 0);
   }
 
   /**

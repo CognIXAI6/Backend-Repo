@@ -1,6 +1,7 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import * as mammoth from 'mammoth';
 import { PDFParse } from 'pdf-parse';
+import * as JSZip from 'jszip';
 import { describeError } from '@/common/utils/log-safe.util';
 
 const SUPPORTED_MIME_TYPES = [
@@ -9,7 +10,14 @@ const SUPPORTED_MIME_TYPES = [
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'text/plain',
   'text/markdown',
+  'text/csv',
+  'application/csv',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 ];
+
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
 
 // Trim to ~120k chars (~30k tokens) to stay within context limits.
 const MAX_CONTENT_CHARS = 120_000;
@@ -22,10 +30,14 @@ export class DocumentExtractionService {
    * Extracts text from a PDF, DOCX, DOC, or plain-text buffer and returns it
    * as a clean Markdown string. Throws BadRequestException for unsupported types.
    */
+  isSupported(mimeType: string | null | undefined): boolean {
+    return !!mimeType && SUPPORTED_MIME_TYPES.includes(mimeType);
+  }
+
   async extract(buffer: Buffer, mimeType: string, filename: string): Promise<string> {
     if (!SUPPORTED_MIME_TYPES.includes(mimeType)) {
       throw new BadRequestException(
-        `Cannot extract text from "${filename}". Supported formats: PDF, DOCX, DOC, TXT.`,
+        `Cannot extract text from "${filename}". Supported formats: PDF, DOCX, DOC, TXT, CSV, XLSX, PPTX.`,
       );
     }
 
@@ -39,6 +51,10 @@ export class DocumentExtractionService {
         mimeType === 'application/msword'
       ) {
         raw = await this.extractDocx(buffer);
+      } else if (mimeType === XLSX_MIME) {
+        raw = await this.extractXlsx(buffer);
+      } else if (mimeType === PPTX_MIME) {
+        raw = await this.extractPptx(buffer);
       } else {
         // plain-text / markdown
         raw = buffer.toString('utf-8');
@@ -63,6 +79,48 @@ export class DocumentExtractionService {
       this.logger.debug('mammoth messages:', result.messages.map((m) => m.message).join('; '));
     }
     return result.value ?? '';
+  }
+
+  /** Text of every slide, in slide order. */
+  private async extractPptx(buffer: Buffer): Promise<string> {
+    const zip = await JSZip.loadAsync(buffer);
+    const slides = Object.keys(zip.files)
+      .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+      .sort((a, b) => Number(a.match(/(\d+)\.xml$/)![1]) - Number(b.match(/(\d+)\.xml$/)![1]));
+    const out: string[] = [];
+    for (const [i, name] of slides.entries()) {
+      const xml = await zip.file(name)!.async('string');
+      const paragraphs = xml.split(/<\/a:p>/).map((p) => [...p.matchAll(/<a:t[^>]*>([^<]*)<\/a:t>/g)].map((m) => decodeXml(m[1])).join(''));
+      out.push(`SLIDE ${i + 1}`, ...paragraphs.filter((t) => t.trim()), '');
+    }
+    return out.join('\n');
+  }
+
+  /** Cell values of every sheet, one row per line, cells separated by " | ". */
+  private async extractXlsx(buffer: Buffer): Promise<string> {
+    const zip = await JSZip.loadAsync(buffer);
+    const sharedXml = (await zip.file('xl/sharedStrings.xml')?.async('string')) ?? '';
+    const shared = [...sharedXml.matchAll(/<si>([\s\S]*?)<\/si>/g)].map((m) =>
+      [...m[1].matchAll(/<t[^>]*>([^<]*)<\/t>/g)].map((t) => decodeXml(t[1])).join(''),
+    );
+    const sheets = Object.keys(zip.files)
+      .filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/.test(name))
+      .sort((a, b) => Number(a.match(/(\d+)\.xml$/)![1]) - Number(b.match(/(\d+)\.xml$/)![1]));
+    const out: string[] = [];
+    for (const [i, name] of sheets.entries()) {
+      const xml = await zip.file(name)!.async('string');
+      out.push(`SHEET ${i + 1}`);
+      for (const row of xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
+        const cells = [...row[1].matchAll(/<c([^>]*)>([\s\S]*?)<\/c>/g)].map((c) => {
+          const type = /\bt="([^"]+)"/.exec(c[1])?.[1];
+          const v = /<v>([^<]*)<\/v>/.exec(c[2])?.[1] ?? [...c[2].matchAll(/<t[^>]*>([^<]*)<\/t>/g)].map((t) => t[1]).join('');
+          return type === 's' ? shared[Number(v)] ?? '' : decodeXml(v);
+        });
+        if (cells.some((c) => c.trim())) out.push(cells.join(' | '));
+      }
+      out.push('');
+    }
+    return out.join('\n');
   }
 
   /**
@@ -126,4 +184,14 @@ export class DocumentExtractionService {
       .toLowerCase()
       .replace(/\b\w/g, (c) => c.toUpperCase());
   }
+}
+
+function decodeXml(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&amp;/g, '&');
 }

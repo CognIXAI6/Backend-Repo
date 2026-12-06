@@ -42,6 +42,7 @@ import { EntitlementsService } from '@/modules/entitlements/entitlements.service
 import { UsageService } from '@/modules/entitlements/usage.service';
 import { RecordingTimingService } from './services/recording-timing.service';
 import { ConversationSummaryRunner, SUMMARY_SWEEP_INTERVAL_MS } from './services/conversation-summary.runner';
+import { RECORDING_DOCUMENT_RULE_MESSAGE } from './constants/summary-rules.constant';
 export { SUMMARY_SWEEP_INTERVAL_MS, SUMMARY_SWEEP_MIN_AGE_MS, SUMMARY_MAX_ATTEMPTS } from './services/conversation-summary.runner';
 import { countWords, describeError } from '@/common/utils/log-safe.util';
 import {
@@ -143,6 +144,11 @@ export interface ActiveSession {
   lastAckedStreamId: string | null;
   /** Logical recording-session id registered via session:timing:start (authenticated sessions only). */
   timingSessionId?: string;
+  /** True once this socket has streamed any recorded audio. A typed-only session never owes a summary. */
+  receivedAudio?: boolean;
+  /** Recorded audio this socket streamed, in ms, counted from chunk arrival gaps (pauses excluded). */
+  audioCapturedMs?: number;
+  lastAudioChunkAt?: number;
   /** Serialises session:timing:* operations and the close on end/disconnect, in arrival order. */
   timingChain?: Promise<unknown>;
   isGuest: boolean;
@@ -686,6 +692,20 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
 
   private settleSummaryRequest(conversationId: string, userId: string, opts: { lastAttempt?: boolean } = {}): Promise<void> {
     return this.summaries.settleSummaryRequest(conversationId, userId, opts);
+  }
+
+  /**
+   * Counts how long this socket has been streaming recorded audio. Gaps longer than
+   * AUDIO_GAP_MS (a pause, or a dropped connection) are not counted as recorded time.
+   */
+  private noteRecordedAudio(session: ActiveSession, now = Date.now()): void {
+    const AUDIO_GAP_MS = 5_000;
+    session.receivedAudio = true;
+    const last = session.lastAudioChunkAt;
+    if (last !== undefined && now - last > 0 && now - last <= AUDIO_GAP_MS) {
+      session.audioCapturedMs = (session.audioCapturedMs ?? 0) + (now - last);
+    }
+    session.lastAudioChunkAt = now;
   }
 
   private markSummaryOwed(session: ActiveSession): Promise<void> {
@@ -1517,6 +1537,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
   ): void {
     const session = this.sessions.get(client.id);
     if (!session) return;
+    this.noteRecordedAudio(session);
 
     const buffer = Buffer.isBuffer(payload.chunk)
       ? payload.chunk
@@ -2250,7 +2271,8 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
           drainComplete: drain.complete,
           correlation: endCorrelation,
           // Clients show "Preparing your summary" straight away instead of waiting for a poll.
-          summaryRequested: !session.isGuest,
+          // Only a session that recorded audio can produce a summary document.
+          summaryRequested: !session.isGuest && session.receivedAudio === true,
         }
         : undefined,
     );
@@ -2960,22 +2982,18 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       // whose tier currently has quota for it — NOT gated behind a single-
       // message keyword regex (see comment above on why). A zero-document
       // tier (Free) or an exhausted monthly cap disables the tool entirely.
-      let documentGenerationEnabled = !session.isGuest;
+      // Documents come only from the automatic summary of a recording longer than
+      // 2 minutes (see ConversationSummaryRunner). A chat turn, typed or spoken, never
+      // generates one, so generate_document is not offered here; if the user asks for a
+      // document the assistant explains the recording rule instead.
+      const documentGenerationEnabled = false as boolean;
       let documentUnavailableReason: string | undefined;
-      let documentUsageLimit: number | null = null;
-
-      if (documentGenerationEnabled && session.entitlements) {
-        if (session.entitlements.maxDocumentsPerMonth <= 0) {
-          documentGenerationEnabled = false;
-          documentUnavailableReason = 'Upgrade your account to use this feature.';
-        } else {
-          documentUsageLimit = session.entitlements.maxDocumentsPerMonth;
-          const docStatus = await this.usageService.getStatus(session.userId, 'documents', documentUsageLimit);
-          if (!docStatus.canUse) {
-            documentGenerationEnabled = false;
-            documentUnavailableReason = `You've used all ${docStatus.limit} documents included in your plan this month. Upgrade for more.`;
-          }
-        }
+      const documentUsageLimit = null as number | null;
+      if (!session.isGuest) {
+        documentUnavailableReason =
+          session.entitlements && session.entitlements.maxDocumentsPerMonth <= 0
+            ? 'Upgrade your account to use this feature.'
+            : RECORDING_DOCUMENT_RULE_MESSAGE;
       }
 
       // Soft hint used ONLY to decide whether this voice turn is worth the

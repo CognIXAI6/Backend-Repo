@@ -12,9 +12,12 @@ import {
   UploadedFile,
   ParseIntPipe,
   DefaultValuePipe,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ResourcesService } from './resources.service';
+import { ResourceContentService } from './resource-content.service';
 import { JwtAuthGuard, CurrentUser } from '@/common';
 import { CreateResourceDto, UpdateResourceDto, ResourceQueryDto } from './dto/resources.dto';
 
@@ -24,7 +27,10 @@ const MAX_FILE_SIZE = 50 * 1024 * 1024;
 @Controller('resources')
 @UseGuards(JwtAuthGuard)
 export class ResourcesController {
-  constructor(private resourcesService: ResourcesService) {}
+  constructor(
+    private resourcesService: ResourcesService,
+    private resourceContent: ResourceContentService,
+  ) {}
 
   @Post()
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_FILE_SIZE } }))
@@ -73,6 +79,32 @@ export class ResourcesController {
     @Param('id') resourceId: string,
   ) {
     return this.resourcesService.findOne(userId, resourceId);
+  }
+
+  /**
+   * In-app preview of a resource file, always served inline so the browser shows it
+   * instead of downloading it. PDFs, images, audio and video come back as the file;
+   * Word documents and other readable files come back as a self-contained HTML page.
+   */
+  @Get(':id/preview')
+  async preview(
+    @CurrentUser('id') userId: string,
+    @Param('id') resourceId: string,
+    @Res() res: Response,
+  ) {
+    const preview = await this.resourceContent.getPreview(userId, resourceId);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
+    if (preview.kind === 'file') {
+      res.setHeader('Content-Type', preview.contentType);
+      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(preview.fileName)}`);
+      res.send(preview.body);
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline');
+    res.send(preview.html);
   }
 
   @Patch(':id')
