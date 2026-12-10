@@ -4,8 +4,11 @@ import {
   BadRequestException,
   ConflictException,
   UnauthorizedException,
+  HttpException,
+  HttpStatus,
   Logger,
 } from '@nestjs/common';
+import { randomInt } from 'crypto';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcryptjs';
@@ -14,9 +17,23 @@ import { Knex } from 'knex';
 import { KNEX_CONNECTION } from '@/database/database.module';
 import { UsersService, User } from '@/modules/users/users.service';
 import { EmailService } from '@/modules/email/email.service';
-import { generateToken, addDays, isExpired, generateOtp, addMinutes } from '@/common';
+import { generateToken, addDays, isExpired, addMinutes } from '@/common';
+import { ErrorLogService } from '@/modules/error-log/error-log.service';
 import { SendOtpDto, VerifyOtpDto, ClerkSyncDto, RefreshTokenDto } from './dto/auth.dto';
 import { describeError } from '@/common/utils/log-safe.util';
+
+/** Wrong guesses allowed against one sign-in code before it is burned. */
+export const OTP_MAX_FAILED_ATTEMPTS = 5;
+/** Codes one email address may request inside OTP_SEND_WINDOW_MINUTES. */
+export const OTP_MAX_SENDS_PER_WINDOW = 5;
+export const OTP_SEND_WINDOW_MINUTES = 15;
+/** Minimum gap between two codes to the same address. */
+export const OTP_RESEND_COOLDOWN_SECONDS = 60;
+
+/** Six digits from the CSPRNG (Math.random is predictable). */
+function generateSecureOtp(): string {
+  return String(randomInt(0, 1_000_000)).padStart(6, '0');
+}
 
 @Injectable()
 export class AuthService {
@@ -30,6 +47,7 @@ export class AuthService {
     private jwtService: JwtService,
     private configService: ConfigService,
     private emailService: EmailService,
+    private errorLogService: ErrorLogService,
   ) {
     this.clerkSecretKey = this.configService.get<string>('clerk.secretKey');
     if (this.clerkSecretKey) {
@@ -47,13 +65,15 @@ export class AuthService {
   async sendOtp(dto: SendOtpDto) {
     const email = dto.email.toLowerCase();
 
+    await this.assertCanSendOtp(email);
+
     // Invalidate any previous unused OTPs for this address
     await this.knex('registration_otps')
       .where('email', email)
       .andWhere('used', false)
       .update({ used: true });
 
-    const otp = generateOtp(6);
+    const otp = generateSecureOtp();
     const hashedOtp = await bcrypt.hash(otp, 10);
 
     await this.knex('registration_otps').insert({
@@ -71,14 +91,60 @@ export class AuthService {
       ? this.emailService.sendLoginOtpEmail(email, otp, existingUser.name ?? undefined)
       : this.emailService.sendRegistrationOtpEmail(email, otp);
 
-    emailPromise.catch((err) =>
-      this.logger.error(`Failed to send OTP email: ${describeError(err)}`),
-    );
+    emailPromise.catch((err) => {
+      this.logger.error(`Failed to send OTP email: ${describeError(err)}`);
+      // Recorded so the ops check can alert when sign-in emails stop going out.
+      this.errorLogService.log({
+        source: 'auth',
+        code: 'otp_email_failed',
+        message: describeError(err),
+        severity: 'error',
+      });
+    });
 
     return {
       message: 'A 6-digit verification code has been sent to your email.',
       isNewUser: !existingUser,
     };
+  }
+
+  /**
+   * Per-address send limits, enforced in the database so they hold across PM2
+   * workers and restarts: one code per OTP_RESEND_COOLDOWN_SECONDS and at most
+   * OTP_MAX_SENDS_PER_WINDOW per OTP_SEND_WINDOW_MINUTES. Stops email bombing and
+   * caps how many codes an attacker can cycle through for one account.
+   */
+  private async assertCanSendOtp(email: string): Promise<void> {
+    const windowStart = addMinutes(new Date(), -OTP_SEND_WINDOW_MINUTES);
+    const recent = await this.knex('registration_otps')
+      .where('email', email)
+      .andWhere('created_at', '>=', windowStart)
+      .orderBy('created_at', 'desc')
+      .select('created_at');
+
+    if (recent.length === 0) return;
+
+    const lastSentAt = new Date(recent[0].created_at).getTime();
+    const cooldownLeft = Math.ceil((lastSentAt + OTP_RESEND_COOLDOWN_SECONDS * 1000 - Date.now()) / 1000);
+    if (cooldownLeft > 0) {
+      throw new HttpException(
+        { message: `Please wait ${cooldownLeft} seconds before requesting another code.`, retryAfterSeconds: cooldownLeft },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    if (recent.length >= OTP_MAX_SENDS_PER_WINDOW) {
+      const oldest = new Date(recent[recent.length - 1].created_at).getTime();
+      const waitSeconds = Math.max(1, Math.ceil((oldest + OTP_SEND_WINDOW_MINUTES * 60_000 - Date.now()) / 1000));
+      const waitMinutes = Math.ceil(waitSeconds / 60);
+      throw new HttpException(
+        {
+          message: `Too many codes requested. Please try again in ${waitMinutes} minute${waitMinutes === 1 ? '' : 's'}.`,
+          retryAfterSeconds: waitSeconds,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
   }
 
   /**
@@ -104,13 +170,35 @@ export class AuthService {
       throw new BadRequestException('Verification code has expired. Please request a new one.');
     }
 
+    if (Number(record.failed_attempts ?? 0) >= OTP_MAX_FAILED_ATTEMPTS) {
+      throw new BadRequestException('Too many incorrect attempts. Please request a new code.');
+    }
+
     const isValid = await bcrypt.compare(dto.otp, record.token);
     if (!isValid) {
+      // Count the miss atomically; the code burns once it reaches the limit, so
+      // parallel guessing cannot get more than a handful of tries per code.
+      const [updated] = await this.knex('registration_otps')
+        .where('id', record.id)
+        .increment('failed_attempts', 1)
+        .returning(['failed_attempts']);
+      const attempts = Number(updated?.failed_attempts ?? OTP_MAX_FAILED_ATTEMPTS);
+      if (attempts >= OTP_MAX_FAILED_ATTEMPTS) {
+        await this.knex('registration_otps').where('id', record.id).update({ used: true });
+        throw new BadRequestException('Too many incorrect attempts. Please request a new code.');
+      }
       throw new BadRequestException('Invalid verification code');
     }
 
-    // Invalidate the used OTP
-    await this.knex('registration_otps').where('id', record.id).update({ used: true });
+    // Invalidate the used OTP. The conditional update makes the code single use
+    // even when two correct submissions race.
+    const consumed = await this.knex('registration_otps')
+      .where({ id: record.id, used: false })
+      .andWhere('failed_attempts', '<', OTP_MAX_FAILED_ATTEMPTS)
+      .update({ used: true });
+    if (!consumed) {
+      throw new BadRequestException('Invalid or expired verification code');
+    }
 
     // Resolve niche: prefer the one on the VerifyOtpDto, fall back to the one stored with the OTP
     const resolvedNicheId = dto.niche_id ?? record.niche_id ?? null;
@@ -340,8 +428,13 @@ export class AuthService {
 
   /** Dev-only: issue a token pair for any user by ID (blocked in production). */
   async devIssueToken(userId: string) {
-    if (this.configService.get('NODE_ENV') === 'production') {
-      throw new UnauthorizedException('Not available in production');
+    // Fail closed: a staging box or a server started without NODE_ENV must not
+    // hand out logins for arbitrary user ids. Needs an explicit opt-in as well.
+    if (
+      this.configService.get('NODE_ENV') === 'production' ||
+      this.configService.get('ALLOW_DEV_TOKEN') !== 'true'
+    ) {
+      throw new UnauthorizedException('Not available');
     }
     if (!userId) throw new UnauthorizedException('userId is required');
     const user = await this.usersService.findById(userId);

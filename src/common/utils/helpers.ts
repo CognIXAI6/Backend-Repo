@@ -6,10 +6,10 @@ export const generateToken = (length = 32): string => {
 };
 
 export const generateOtp = (length = 6): string => {
-  const digits = '0123456789';
+  // CSPRNG digits: these codes are login secrets, Math.random is predictable.
   let otp = '';
   for (let i = 0; i < length; i++) {
-    otp += digits[Math.floor(Math.random() * digits.length)];
+    otp += String(crypto.randomInt(0, 10));
   }
   return otp;
 };

@@ -24,7 +24,7 @@ describe('VoiceGateway owed summary sweep', () => {
   it('finishes an owed summary lost to a restart and clears the marker once ready', async () => {
     const cs = conv([{ id: 'c1', user_id: 'u1', summary_attempts: 0 }], { c1: { summary_status: 'ready' } });
     const gw = gatewayWith(cs);
-    const regen = jest.spyOn(gw, 'regenerateSummaryForConversation').mockResolvedValue({});
+    const regen = jest.spyOn(gw.summaries, 'regenerateSummaryForConversation').mockResolvedValue({});
     await expect(gw.sweepOwedSummaries()).resolves.toBe(1);
     expect(cs.takeSummaryAttempt).toHaveBeenCalledWith('c1', 'u1', 0);
     expect(regen).toHaveBeenCalledWith('c1', 'u1');
@@ -48,7 +48,7 @@ describe('VoiceGateway owed summary sweep', () => {
   it('clears at once when a retry cannot help', async () => {
     const cs = conv([{ id: 'c1', user_id: 'u1', summary_attempts: 0 }], { c1: { summary_status: 'failed', summary_skip_reason: 'context_too_large' } });
     const gw = gatewayWith(cs);
-    jest.spyOn(gw, 'regenerateSummaryForConversation').mockResolvedValue({});
+    jest.spyOn(gw.summaries, 'regenerateSummaryForConversation').mockResolvedValue({});
     await gw.sweepOwedSummaries();
     expect(cs.clearSummaryRequest).toHaveBeenCalled();
   });
@@ -62,7 +62,7 @@ describe('VoiceGateway owed summary sweep', () => {
     gw.sessions.set('sock', { conversationId: 'live' });
     gw.pendingDisconnectSummaries.set('grace', setTimeout(() => undefined, 0));
     gw.summariesInFlight.add('running');
-    const regen = jest.spyOn(gw, 'regenerateSummaryForConversation').mockResolvedValue({});
+    const regen = jest.spyOn(gw.summaries, 'regenerateSummaryForConversation').mockResolvedValue({});
     await expect(gw.sweepOwedSummaries()).resolves.toBe(0);
     expect(regen).not.toHaveBeenCalled();
     expect(cs.takeSummaryAttempt).not.toHaveBeenCalled();
@@ -72,7 +72,7 @@ describe('VoiceGateway owed summary sweep', () => {
     const cs = conv([{ id: 'c1', user_id: 'u1', summary_attempts: 0 }], {});
     cs.takeSummaryAttempt.mockResolvedValue(false);
     const gw = gatewayWith(cs);
-    const regen = jest.spyOn(gw, 'regenerateSummaryForConversation').mockResolvedValue({});
+    const regen = jest.spyOn(gw.summaries, 'regenerateSummaryForConversation').mockResolvedValue({});
     await gw.sweepOwedSummaries();
     expect(regen).not.toHaveBeenCalled();
   });
@@ -89,7 +89,7 @@ describe('VoiceGateway owed summary sweep', () => {
     const cs = conv([], {});
     const gw = gatewayWith(cs);
     const client = { id: 'sock', emit: jest.fn() } as any;
-    const session: any = { conversationId: 'c1', userId: 'u1', isGuest: false, traceId: 't' };
+    const session: any = { conversationId: 'c1', userId: 'u1', isGuest: false, traceId: 't', receivedAudio: true };
     gw.sessions.set('sock', session);
     const order: string[] = [];
     cs.requestSummary.mockImplementation(async () => { order.push('owed'); return true; });
@@ -102,5 +102,22 @@ describe('VoiceGateway owed summary sweep', () => {
     expect(order).toEqual(['owed', 'drain']);
     const ended = client.emit.mock.calls.find((c: any[]) => c[0] === 'session:ended')[1];
     expect(ended.summaryRequested).toBe(true);
+  });
+
+  it('a typed-only session (no recorded audio) never owes a summary and says none is coming', async () => {
+    const cs = conv([], {});
+    const gw = gatewayWith(cs);
+    const client = { id: 'sock', emit: jest.fn() } as any;
+    const session: any = { conversationId: 'c1', userId: 'u1', isGuest: false, traceId: 't' };
+    gw.sessions.set('sock', session);
+    jest.spyOn(gw, 'drainSessionTurns').mockResolvedValue({ complete: true });
+    jest.spyOn(gw, 'finalizeSessionOnExit').mockResolvedValue(undefined);
+    jest.spyOn(gw, 'cleanupSession').mockImplementation(() => undefined);
+    jest.spyOn(gw, 'logLifecycle').mockImplementation(() => undefined);
+    jest.spyOn(gw, 'correlation').mockReturnValue({});
+    await gw.handleSessionEnd(client);
+    expect(cs.requestSummary).not.toHaveBeenCalled();
+    const ended = client.emit.mock.calls.find((c: any[]) => c[0] === 'session:ended')[1];
+    expect(ended.summaryRequested).toBe(false);
   });
 });
