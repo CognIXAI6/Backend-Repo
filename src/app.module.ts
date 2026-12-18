@@ -51,6 +51,7 @@ import { DocumentModule } from './modules/documents/document.module';
 import { PushNotificationModule } from './modules/notifications/push-notification.module';
 import { EntitlementsModule } from './modules/entitlements/entitlements.module';
 import { OpsMonitorModule } from './modules/ops-monitor/ops-monitor.module';
+import { AccountExportModule } from './modules/account-export/account-export.module';
 import { ContactModule } from './modules/contact/contact.module';
 
 @Module({
@@ -99,6 +100,7 @@ import { ContactModule } from './modules/contact/contact.module';
     PushNotificationModule,
     OpsMonitorModule,
     ContactModule,
+    AccountExportModule,
   ],
   providers: [
     {
