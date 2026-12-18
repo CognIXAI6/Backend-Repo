@@ -10,11 +10,19 @@ export interface EmailAttachment {
 }
 
 interface EmailOptions {
-  to: string;
+  to: string | string[];
   subject: string;
-  html: string;
+  /** At least one of html or text is required. */
+  html?: string;
   text?: string;
   attachments?: EmailAttachment[];
+  replyTo?: string;
+  headers?: Record<string, string>;
+  /**
+   * Resend idempotency key: a repeat send with the same key within 24 hours
+   * returns the original email instead of sending another. Ignored by SMTP.
+   */
+  idempotencyKey?: string;
 }
 
 @Injectable()
@@ -41,7 +49,8 @@ export class EmailService {
     }
   }
 
-async sendEmail(options: EmailOptions): Promise<void> {
+/** Sends one email and returns the provider's message id when it gives one. */
+async sendEmail(options: EmailOptions): Promise<string | undefined> {
   const from = `${this.configService.get('email.fromName')} <${this.configService.get('email.from')}>`;
   
   const transport = this.resend ? 'resend' : this.transporter ? 'smtp' : 'none';
@@ -49,13 +58,20 @@ async sendEmail(options: EmailOptions): Promise<void> {
 
   try {
     if (this.resend) {
-      const { data, error } = await this.resend.emails.send({
+      const requestOptions = options.idempotencyKey ? this.resendIdempotencyOptions(options.idempotencyKey) : undefined;
+      const payload = {
         from,
         to: options.to,
         subject: options.subject,
-        html: options.html,
+        ...(options.html !== undefined ? { html: options.html } : {}),
+        ...(options.text !== undefined ? { text: options.text } : {}),
+        ...(options.replyTo ? { reply_to: options.replyTo } : {}),
+        ...(options.headers ? { headers: options.headers } : {}),
         attachments: options.attachments,
-      });
+      } as Parameters<Resend['emails']['send']>[0];
+      const { data, error } = requestOptions
+        ? await this.resend.emails.send(payload, requestOptions)
+        : await this.resend.emails.send(payload);
 
       if (error) {
         this.logger.error(`Resend API error: ${describeError(error)}`);
@@ -68,6 +84,7 @@ async sendEmail(options: EmailOptions): Promise<void> {
       }
 
       this.logger.log(`Email sent via Resend. ID: ${data?.id}`);
+      return data?.id;
     } else if (this.transporter) {
       const info = await this.transporter.sendMail({
           from,
@@ -76,8 +93,11 @@ async sendEmail(options: EmailOptions): Promise<void> {
           html: options.html,
           text: options.text,
           attachments: options.attachments,
+          replyTo: options.replyTo,
+          headers: options.headers,
         });
       this.logger.log(`Email sent via Nodemailer. MessageId: ${info.messageId}`);
+      return info.messageId;
     } else {
       throw new Error('No email transport configured');
     }
@@ -87,6 +107,18 @@ async sendEmail(options: EmailOptions): Promise<void> {
   }
 }
 
+
+  /**
+   * resend@2 has no idempotency option of its own, but passes request options
+   * through to fetch, so the key rides as a header on its existing auth headers.
+   */
+  private resendIdempotencyOptions(key: string): any {
+    const base = (this.resend as unknown as { headers?: unknown })?.headers;
+    if (!(base instanceof Headers)) return undefined;
+    const headers = new Headers(base);
+    headers.set('Idempotency-Key', key.slice(0, 256));
+    return { headers };
+  }
 
   async sendVerificationEmail(email: string, token: string, name?: string): Promise<void> {
     const frontendUrl = this.configService.get('app.frontendUrl');

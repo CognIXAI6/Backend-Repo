@@ -2,12 +2,10 @@
 import './instrument';
 
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Logger } from 'nestjs-pino';
 import { AppModule } from './app.module';
-import * as bodyParser from 'body-parser';
-import { correlationIdMiddleware } from './common/middleware/correlation-id.middleware';
+import { configureHttpApp } from './http-app.setup';
 
 // NestJS's own exception filters do not cover Node.js-level EventEmitter
 // errors. The Deepgram SDK's WS-close race that used to land here is now
@@ -36,62 +34,11 @@ async function bootstrap() {
   // Use Pino logger
   app.useLogger(app.get(Logger));
 
-  // Stamp every request with a correlation ID before anything else runs, so
-  // it's available to every downstream handler and to the exception filter.
-  app.use(correlationIdMiddleware);
-
-  // Single JSON body parser: 15 MB limit + rawBody capture for Stripe webhook
-  // verification. Must be registered once — multiple body parsers on the same
-  // route consume the stream and leave req.rawBody undefined.
-  app.use(
-    bodyParser.json({
-      limit: '15mb',
-      verify: (req: any, _res, buf) => {
-        req.rawBody = buf;
-      },
-    }),
-  );
-  app.use(bodyParser.urlencoded({ limit: '15mb', extended: true }));
+  configureHttpApp(app);
   const configService = app.get(ConfigService);
   const port = configService.get('app.port');
   const apiPrefix = configService.get('app.apiPrefix');
   const apiVersion = configService.get('app.apiVersion');
-  // CORS
-  const frontendUrl = configService.get<string>('app.frontendUrl') ?? '';
-  const allowedOrigins: string[] = [
-    'http://localhost:3000',
-    'http://localhost:3001',
-    ...new Set([
-      frontendUrl,
-      frontendUrl.startsWith('https://www.')
-        ? frontendUrl.replace('https://www.', 'https://')
-        : frontendUrl.replace('https://', 'https://www.'),
-    ].filter(Boolean)),
-  ];
-
-  app.enableCors({
-    origin: allowedOrigins,
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  });
-
-  // Global prefix: /api
-  app.setGlobalPrefix(apiPrefix);
-
-  // API versioning: /api/v1
-  app.enableVersioning({
-    type: VersioningType.URI,
-    defaultVersion: apiVersion.replace('v', ''),
-  });
-
-  // Validation
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-    }),
-  );
 
   await app.listen(port);
 
