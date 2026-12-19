@@ -115,6 +115,13 @@ d('contact messages (real Postgres)', () => {
     return fetch(`${base}${PATH}`, { method: 'POST', headers, body: opts.raw ?? JSON.stringify(payload) });
   };
 
+  const CONTACT_MESSAGES: Record<string, [number, string]> = {"CONTACT_ORIGIN_NOT_ALLOWED": [403, "Origin not allowed."], "CONTACT_IDEMPOTENCY_CONFLICT": [409, "This Idempotency-Key was already used for a different message."], "INVALID_CONTACT_REQUEST": [400, "Send a JSON object with a UUID v4 Idempotency-Key header."], "UNSUPPORTED_CONTENT_TYPE": [415, "Content-Type must be application/json."], "CONTACT_REQUEST_TOO_LARGE": [413, "Request body is too large."], "CONTACT_RATE_LIMITED": [429, "Too many messages. Please try again later."], "CONTACT_UNAVAILABLE": [503, "The contact form is temporarily unavailable. Please try again later."]};
+  /** The app-wide error shape: { statusCode, message[], correlationId } (plus debug outside production). */
+  const expectContactError = (got: unknown, code: string) => {
+    const [statusCode, message] = CONTACT_MESSAGES[code];
+    expect(got).toMatchObject({ statusCode, message: [message] });
+  };
+
   it('answers an allowed preflight with 204 and refuses an origin outside the allowlist', async () => {
     const ok = await fetch(`${base}${PATH}`, {
       method: 'OPTIONS',
@@ -139,22 +146,22 @@ d('contact messages (real Postgres)', () => {
 
     const badPost = await post(body(), { origin: 'https://evil.test' });
     expect(badPost.status).toBe(403);
-    expect(await badPost.json()).toEqual({ code: 'CONTACT_ORIGIN_NOT_ALLOWED' });
+    expectContactError(await badPost.json(), 'CONTACT_ORIGIN_NOT_ALLOWED');
     expect(await knex('contact_messages').count('* as n').first()).toEqual({ n: '0' });
   });
 
-  it('accepts a signed-out browser and a native client with a bare 202 receipt', async () => {
+  it('accepts a signed-out browser and a native client with a 202 receipt in the standard envelope', async () => {
     const web = await post(body(), { origin: WEB, headers: { Authorization: 'Bearer not-a-real-token', Cookie: 'session=x' } });
     expect(web.status).toBe(202);
     expect(web.headers.get('access-control-allow-origin')).toBe(WEB);
     expect(web.headers.get('vary')).toContain('Origin');
-    const webReceipt = await web.json();
+    const webReceipt = (await web.json()).data;
     expect(webReceipt).toEqual({ id: expect.stringMatching(/^cm_[0-9A-Z]{26}$/), status: 'accepted' });
 
     const native = await post(body({ contactingAs: 'individual' }));
     expect(native.status).toBe(202);
     expect(native.headers.get('access-control-allow-origin')).toBeNull();
-    const nativeReceipt = await native.json();
+    const nativeReceipt = (await native.json()).data;
 
     const rows = await knex('contact_messages').orderBy('created_at').select('id', 'channel', 'delivery_status', 'email', 'ip_hash');
     expect(rows.map((r) => [r.id, r.channel, r.delivery_status])).toEqual([
@@ -177,13 +184,13 @@ d('contact messages (real Postgres)', () => {
     const key = randomUUID();
     const responses = await Promise.all(Array.from({ length: 8 }, () => post(body(), { key })));
     expect(responses.map((r) => r.status)).toEqual(Array(8).fill(202));
-    const ids = new Set(await Promise.all(responses.map(async (r) => (await r.json()).id)));
+    const ids = new Set(await Promise.all(responses.map(async (r) => (await r.json()).data.id)));
     expect(ids.size).toBe(1);
 
     // Retry after a lost response: same key, same payload modulo whitespace and email case.
     const retry = await post(body({ firstName: '  Test ', email: 'Synthetic.Sender@Example.org' }), { key });
     expect(retry.status).toBe(202);
-    expect((await retry.json()).id).toBe([...ids][0]);
+    expect((await retry.json()).data.id).toBe([...ids][0]);
 
     expect(await knex('contact_messages').count('* as n').first()).toEqual({ n: '1' });
     await Promise.all([delivery.drain(), delivery.drain()]);
@@ -196,36 +203,37 @@ d('contact messages (real Postgres)', () => {
     expect((await post(body(), { key })).status).toBe(202);
     const conflict = await post(body({ message: 'Something else' }), { key });
     expect(conflict.status).toBe(409);
-    expect(await conflict.json()).toEqual({ code: 'CONTACT_IDEMPOTENCY_CONFLICT' });
+    expectContactError(await conflict.json(), 'CONTACT_IDEMPOTENCY_CONFLICT');
   });
 
   it('rejects bad requests with the documented codes, keeping CORS headers on errors', async () => {
     const missingKey = await post(body(), { key: null, origin: WEB });
     expect(missingKey.status).toBe(400);
     expect(missingKey.headers.get('access-control-allow-origin')).toBe(WEB);
-    expect(await missingKey.json()).toEqual({ code: 'INVALID_CONTACT_REQUEST' });
+    expectContactError(await missingKey.json(), 'INVALID_CONTACT_REQUEST');
 
     expect((await post(body(), { key: 'not-a-uuid' })).status).toBe(400);
 
     const badJson = await post(null, { raw: '{"firstName": ', origin: WEB });
     expect(badJson.status).toBe(400);
     expect(badJson.headers.get('access-control-allow-origin')).toBe(WEB);
-    expect(await badJson.json()).toEqual({ code: 'INVALID_CONTACT_REQUEST' });
+    expectContactError(await badJson.json(), 'INVALID_CONTACT_REQUEST');
 
     const wrongType = await post(null, { raw: 'firstName=a', headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
     expect(wrongType.status).toBe(415);
-    expect(await wrongType.json()).toEqual({ code: 'UNSUPPORTED_CONTENT_TYPE' });
+    expectContactError(await wrongType.json(), 'UNSUPPORTED_CONTENT_TYPE');
 
     const tooBig = await post(body({ message: 'x'.repeat(200_000) }), { origin: WEB });
     expect(tooBig.status).toBe(413);
     expect(tooBig.headers.get('access-control-allow-origin')).toBe(WEB);
-    expect(await tooBig.json()).toEqual({ code: 'CONTACT_REQUEST_TOO_LARGE' });
+    expectContactError(await tooBig.json(), 'CONTACT_REQUEST_TOO_LARGE');
 
     const fields = await post({ firstName: null, lastName: 'Sender', email: 'nope', contactingAs: 'robot', message: 'x'.repeat(5001) });
-    expect(fields.status).toBe(422);
+    expect(fields.status).toBe(400);
     const fieldBody = await fields.json();
-    expect(fieldBody.code).toBe('INVALID_CONTACT_FIELDS');
-    expect(Object.keys(fieldBody.fieldErrors).sort()).toEqual(['contactingAs', 'email', 'firstName', 'message']);
+    expect(fieldBody).toMatchObject({ statusCode: 400, correlationId: expect.any(String) });
+    expect(fieldBody.message).toHaveLength(4);
+    expect(fieldBody.message).toEqual(expect.arrayContaining(['Enter a valid email address.', 'Select a supported contact role.']));
     expect(JSON.stringify(fieldBody)).not.toContain('nope');
 
     expect(await knex('contact_messages').count('* as n').first()).toEqual({ n: '0' });
@@ -240,7 +248,7 @@ d('contact messages (real Postgres)', () => {
     }
     expect(statuses.slice(0, 10)).toEqual(Array(10).fill(202));
     expect(statuses[10]).toBe(429);
-    expect(await last!.json()).toEqual({ code: 'CONTACT_RATE_LIMITED' });
+    expectContactError(await last!.json(), 'CONTACT_RATE_LIMITED');
     expect(Number(last!.headers.get('retry-after'))).toBeGreaterThan(0);
   });
 
@@ -258,11 +266,11 @@ d('contact messages (real Postgres)', () => {
     const res = await post(body());
     process.env.CONTACT_SUPPORT_EMAIL = 'support@cognix.test';
     expect(res.status).toBe(503);
-    expect(await res.json()).toEqual({ code: 'CONTACT_UNAVAILABLE' });
+    expectContactError(await res.json(), 'CONTACT_UNAVAILABLE');
   });
 
   it('delivers a plain-text email with Reply-To and a per-message idempotency key', async () => {
-    const { id } = await (await post(body())).json();
+    const { id } = (await (await post(body())).json()).data;
     await delivery.drain();
     expect(sendEmail).toHaveBeenCalledWith({
       to: ['support@cognix.test'],
@@ -278,7 +286,7 @@ d('contact messages (real Postgres)', () => {
   });
 
   it('recovers from a transient delivery failure on the next attempt', async () => {
-    const { id } = await (await post(body())).json();
+    const { id } = (await (await post(body())).json()).data;
     sendEmail.mockRejectedValueOnce(Object.assign(new Error('Resend failed: rate limited'), { statusCode: 429, code: 'rate_limit_exceeded' }));
     await delivery.drain();
     let row = await knex('contact_messages').where('id', id).first();
@@ -293,7 +301,7 @@ d('contact messages (real Postgres)', () => {
   });
 
   it('marks an exhausted delivery failed, alerts ops, and lets an admin read, retry and resolve it', async () => {
-    const { id } = await (await post(body())).json();
+    const { id } = (await (await post(body())).json()).data;
     sendEmail.mockRejectedValue(Object.assign(new Error('Resend failed'), { statusCode: 500, code: 'application_error' }));
     for (let i = 0; i < CONTACT_DELIVERY_MAX_ATTEMPTS; i++) {
       await knex('contact_messages').where('id', id).update({ next_attempt_at: new Date(Date.now() - 1000) });

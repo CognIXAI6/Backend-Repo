@@ -18,24 +18,24 @@ Headers: `Content-Type: application/json` and `Idempotency-Key: <UUID v4>`, both
 
 Characters are counted as Unicode code points (an emoji is one). Unknown fields are ignored.
 
-`202 Accepted` once the submission and its pending delivery are stored:
+`202 Accepted` once the submission and its pending delivery are stored, in the app-wide envelope:
 
 ```json
-{ "id": "cm_01JXY3P94H3B5N0D4ZDG2P2F21", "status": "accepted" }
+{ "status": "success", "data": { "id": "cm_01JXY3P94H3B5N0D4ZDG2P2F21", "status": "accepted" } }
 ```
 
-Errors are `{ "code": "...", "fieldErrors"?: { "<field>": "<message>" } }`, never echoing submitted values.
+Errors use the global exception filter's shape, `{ "statusCode": 400, "message": ["..."], "correlationId": "..." }`, and never echo submitted values. Field problems list one message per invalid field, like other validation errors in the API.
 
-| Status | Code | When |
+| Status | Message | When |
 | --- | --- | --- |
-| 400 | `INVALID_CONTACT_REQUEST` | Unreadable JSON, a body that is not an object, missing or non-v4 `Idempotency-Key` |
-| 403 | `CONTACT_ORIGIN_NOT_ALLOWED` | Browser `Origin` outside the allowlist (preflight or POST) |
-| 413 | `CONTACT_REQUEST_TOO_LARGE` | Body over 96 KB (a valid submission is at most about 63 KB even fully escaped) |
-| 415 | `UNSUPPORTED_CONTENT_TYPE` | Not `application/json` (a charset other than UTF-8 counts) |
-| 422 | `INVALID_CONTACT_FIELDS` | Missing, null or invalid fields, with `fieldErrors` |
-| 409 | `CONTACT_IDEMPOTENCY_CONFLICT` | Key already used with a different payload |
-| 429 | `CONTACT_RATE_LIMITED` | Limit reached; `Retry-After` in seconds |
-| 503 | `CONTACT_UNAVAILABLE` | Intake switched off, no support inbox configured, or the database is unavailable |
+| 400 | Send a JSON object with a UUID v4 Idempotency-Key header. | Unreadable JSON, a body that is not an object, missing or non-v4 `Idempotency-Key` |
+| 400 | One message per field, e.g. "Enter a valid email address." | Missing, null or invalid fields |
+| 403 | Origin not allowed. | Browser `Origin` outside the allowlist (preflight or POST) |
+| 409 | This Idempotency-Key was already used for a different message. | Key already used with a different payload |
+| 413 | Request body is too large. | Body over 96 KB (a valid submission is at most about 63 KB even fully escaped) |
+| 415 | Content-Type must be application/json. | Not `application/json` (a charset other than UTF-8 counts) |
+| 429 | Too many messages. Please try again later. | Limit reached; `Retry-After` in seconds |
+| 503 | The contact form is temporarily unavailable. Please try again later. | Intake switched off, no support inbox configured, or the database is unavailable |
 
 Checks run in this order: origin, content type, size, JSON, per-client rate limit, idempotency key, fields, replay or conflict, sender and global limits.
 

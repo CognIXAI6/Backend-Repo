@@ -5,7 +5,7 @@ import type { Request } from 'express';
 import { KNEX_CONNECTION } from '@/database/database.module';
 import { describeError } from '@/common/utils/log-safe.util';
 import { parseIdempotencyKey } from '@/modules/contact/contact.validation';
-import { EXPORT_BODY_INVALID, ExportHttpError, isEmptyJsonObject } from './account-export.http';
+import { ExportHttpError, isEmptyJsonObject } from './account-export.http';
 
 export type ExportStatus = 'queued' | 'processing' | 'ready' | 'failed' | 'expired';
 
@@ -84,7 +84,9 @@ export class AccountExportService {
    */
   async request(userId: string, req: Request): Promise<{ view: ExportView; created: boolean }> {
     const key = parseIdempotencyKey(req.headers['idempotency-key']);
-    if (!key || (req as any)[EXPORT_BODY_INVALID] || !isEmptyJsonObject(req.body)) {
+    const hasBody = Number(req.headers['content-length'] ?? 0) > 0 || !!req.headers['transfer-encoding'];
+    const isJson = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() === 'application/json';
+    if (!key || (hasBody && !isJson) || !isEmptyJsonObject(req.body)) {
       throw new ExportHttpError(400, 'INVALID_EXPORT_REQUEST');
     }
     const settings = exportSettings();

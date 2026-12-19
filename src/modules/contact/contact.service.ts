@@ -54,7 +54,7 @@ export class ContactService {
     if (!key) throw new ContactHttpError(400, 'INVALID_CONTACT_REQUEST');
 
     const validated = validateContactBody(req.body);
-    if (!validated.ok) throw new ContactHttpError(422, 'INVALID_CONTACT_FIELDS', validated.fieldErrors);
+    if (!validated.ok) throw new ContactHttpError(400, 'INVALID_CONTACT_FIELDS', validated.fieldErrors);
     const submission = validated.value;
     const hash = payloadHash(submission);
 

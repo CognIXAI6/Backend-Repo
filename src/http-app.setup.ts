@@ -4,7 +4,6 @@ import * as bodyParser from 'body-parser';
 import { correlationIdMiddleware } from './common/middleware/correlation-id.middleware';
 import { buildAllowedOrigins } from './common/utils/cors-origins.util';
 import { CONTACT_INTAKE_FLAG, createContactIntakeMiddleware } from './modules/contact/contact.http';
-import { EXPORT_HTTP_FLAG, createExportHttpMiddleware } from './modules/account-export/account-export.http';
 
 /**
  * The HTTP pipeline main.ts applies before listen: middleware order, CORS,
@@ -30,15 +29,6 @@ export function configureHttpApp(app: INestApplication): void {
     }),
   );
 
-  // Account data exports: contract-exact CORS (including on errors), no-store,
-  // and their own small JSON body handling, ahead of the global parser.
-  app.use(
-    createExportHttpMiddleware({
-      basePath: `/${apiPrefix}/${apiVersion}/account/data-exports`,
-      allowedOrigins,
-    }),
-  );
-
   // Single JSON body parser: 15 MB limit + rawBody capture for Stripe webhook
   // verification. Must be registered once — multiple body parsers on the same
   // route consume the stream and leave req.rawBody undefined.
@@ -52,13 +42,15 @@ export function configureHttpApp(app: INestApplication): void {
   );
   app.use(bodyParser.urlencoded({ limit: '15mb', extended: true }));
 
-  // CORS (the contact and export endpoints answer their own CORS and are skipped here).
+  // CORS (the contact endpoint answers its own CORS and is skipped here).
   app.enableCors((req: any, callback) => {
-    if (req[CONTACT_INTAKE_FLAG] || req[EXPORT_HTTP_FLAG]) return callback(null, { origin: false });
+    if (req[CONTACT_INTAKE_FLAG]) return callback(null, { origin: false });
     callback(null, {
       origin: allowedOrigins,
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      // Let browsers read rate-limit hints and download filenames.
+      exposedHeaders: ['Retry-After', 'Content-Disposition'],
     });
   });
 

@@ -150,24 +150,35 @@ d('account data exports (real Postgres)', () => {
   const status = (token: string, id: string) => fetch(`${base}${PATH}/${id}`, { headers: auth(token) });
   const download = (token: string, id: string) => fetch(`${base}${PATH}/${id}/download`, { headers: auth(token) });
 
+  const data = async (res: Response) => {
+    const body = await res.json();
+    expect(body).toEqual({ status: 'success', data: expect.any(Object) });
+    return body.data;
+  };
+  const MESSAGES: Record<string, [number, string]> = {"EXPORT_NOT_READY": [409, "This data export is not ready to download."], "EXPORT_NOT_FOUND": [404, "Data export not found."], "EXPORT_EXPIRED": [410, "This data export has expired. Request a new one."], "UNAUTHENTICATED": [401, "Invalid or expired token"], "INVALID_EXPORT_REQUEST": [400, "Send an empty JSON object with a UUID v4 Idempotency-Key header."], "EXPORT_RATE_LIMITED": [429, "Too many data export requests. Please try again later."]};
+  const expectError = (body: unknown, code: string) => {
+    const [statusCode, message] = MESSAGES[code];
+    expect(body).toMatchObject({ statusCode, message: [message], correlationId: expect.any(String) });
+  };
+
   it('requests, reports and downloads an export whose ZIP matches the documented scope', async () => {
     const res = await create(owner.token);
     expect(res.status).toBe(202);
     expect(res.headers.get('cache-control')).toBe('no-store');
-    const job = await res.json();
+    const job = await data(res);
     expect(job).toEqual({ id: expect.stringMatching(/^exp_[0-9A-Z]{26}$/), status: 'queued', createdAt: expect.any(String), expiresAt: null });
     expect(new Date(job.createdAt).toISOString()).toBe(job.createdAt);
 
     const early = await download(owner.token, job.id);
     expect(early.status).toBe(409);
-    expect(await early.json()).toEqual({ code: 'EXPORT_NOT_READY' });
+    expectError(await early.json(), 'EXPORT_NOT_READY');
 
     await worker.drain();
 
     const ready = await status(owner.token, job.id);
     expect(ready.status).toBe(200);
     expect(ready.headers.get('cache-control')).toBe('no-store');
-    const view = await ready.json();
+    const view = await data(ready);
     expect(view).toEqual({ id: job.id, status: 'ready', createdAt: job.createdAt, expiresAt: expect.any(String) });
     const ttlHours = (new Date(view.expiresAt).getTime() - Date.now()) / 3600_000;
     expect(ttlHours).toBeGreaterThan(167);
@@ -224,7 +235,7 @@ d('account data exports (real Postgres)', () => {
     const key = randomUUID();
     const responses = await Promise.all(Array.from({ length: 8 }, () => create(owner.token, { key })));
     expect(responses.map((r) => r.status)).toEqual(Array(8).fill(202));
-    const ids = new Set((await Promise.all(responses.map((r) => r.json()))).map((j) => j.id));
+    const ids = new Set((await Promise.all(responses.map((r) => data(r)))).map((j) => j.id));
     expect(ids.size).toBe(1);
     expect(await knex('data_exports').where('user_id', owner.id).count('* as n').first()).toEqual({ n: '1' });
 
@@ -233,31 +244,31 @@ d('account data exports (real Postgres)', () => {
     expect(await knex('data_export_archives').where('export_id', id).count('* as n').first()).toEqual({ n: '1' });
 
     // Replaying after generation returns the same, now ready, job and queues nothing.
-    const replay = await (await create(owner.token, { key })).json();
+    const replay = await data(await create(owner.token, { key }));
     expect(replay).toMatchObject({ id, status: 'ready' });
     expect(await knex('data_exports').where('user_id', owner.id).count('* as n').first()).toEqual({ n: '1' });
 
     // The same key from another account is a separate job.
-    const theirs = await (await create(other.token, { key })).json();
+    const theirs = await data(await create(other.token, { key }));
     expect(theirs.id).not.toBe(id);
   });
 
   it('reports a failed generation, refuses its download, and a fresh request succeeds', async () => {
     const spy = jest.spyOn(collector, 'collectAccountExport').mockRejectedValue(Object.assign(new Error(`boom ${MARKER}`), { code: 'synthetic_failure' }));
-    const failed = await (await create(owner.token)).json();
+    const failed = await data(await create(owner.token));
     for (let i = 0; i < 3; i++) {
       await knex('data_exports').where('id', failed.id).update({ next_attempt_at: new Date(Date.now() - 1000) });
       await worker.drain();
     }
-    expect(await (await status(owner.token, failed.id)).json()).toEqual({ id: failed.id, status: 'failed', createdAt: failed.createdAt, expiresAt: null });
+    expect(await data(await status(owner.token, failed.id))).toEqual({ id: failed.id, status: 'failed', createdAt: failed.createdAt, expiresAt: null });
     expect(await knex('data_exports').where('id', failed.id).first()).toMatchObject({ attempts: 3, last_error_code: 'synthetic_failure' });
     const dl = await download(owner.token, failed.id);
     expect(dl.status).toBe(409);
-    expect(await dl.json()).toEqual({ code: 'EXPORT_NOT_READY' });
+    expectError(await dl.json(), 'EXPORT_NOT_READY');
     expect(logged.join('\n')).not.toContain(MARKER);
     spy.mockRestore();
 
-    const fresh = await (await create(owner.token)).json();
+    const fresh = await data(await create(owner.token));
     expect(fresh.id).not.toBe(failed.id);
     await worker.drain();
     expect((await status(owner.token, fresh.id)).status).toBe(200);
@@ -265,28 +276,28 @@ d('account data exports (real Postgres)', () => {
   });
 
   it("gives another account 404 for both status and download, and 404 for unknown ids", async () => {
-    const job = await (await create(owner.token)).json();
+    const job = await data(await create(owner.token));
     await worker.drain();
     for (const res of [await status(other.token, job.id), await download(other.token, job.id), await status(owner.token, 'exp_UNKNOWN'), await download(owner.token, 'x'.repeat(200))]) {
       expect(res.status).toBe(404);
-      expect(await res.json()).toEqual({ code: 'EXPORT_NOT_FOUND' });
+      expectError(await res.json(), 'EXPORT_NOT_FOUND');
     }
   });
 
   it('refuses expired archives with 410, deletes their bytes and keeps the job readable', async () => {
-    const job = await (await create(owner.token)).json();
+    const job = await data(await create(owner.token));
     await worker.drain();
     await knex('data_exports').where('id', job.id).update({ expires_at: new Date(Date.now() - 1000) });
 
     // Before the sweep the status already reads as expired and the download is refused.
-    expect((await (await status(owner.token, job.id)).json()).status).toBe('expired');
+    expect((await data(await status(owner.token, job.id))).status).toBe('expired');
     let dl = await download(owner.token, job.id);
     expect(dl.status).toBe(410);
-    expect(await dl.json()).toEqual({ code: 'EXPORT_EXPIRED' });
+    expectError(await dl.json(), 'EXPORT_EXPIRED');
 
     expect(await worker.expireArchives()).toBe(1);
     expect(await knex('data_export_archives').where('export_id', job.id).first()).toBeUndefined();
-    const view = await (await status(owner.token, job.id)).json();
+    const view = await data(await status(owner.token, job.id));
     expect(view).toEqual({ id: job.id, status: 'expired', createdAt: job.createdAt, expiresAt: expect.any(String) });
     dl = await download(owner.token, job.id);
     expect(dl.status).toBe(410);
@@ -300,11 +311,10 @@ d('account data exports (real Postgres)', () => {
   it('answers 401 UNAUTHENTICATED for missing, invalid or deleted-account tokens', async () => {
     const noAuth = await fetch(`${base}${PATH}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() }, body: '{}' });
     expect(noAuth.status).toBe(401);
-    expect(await noAuth.json()).toEqual({ code: 'UNAUTHENTICATED' });
-    expect(noAuth.headers.get('cache-control')).toBe('no-store');
+    expectError(await noAuth.json(), 'UNAUTHENTICATED');
     const bad = await status('not-a-jwt', 'exp_X');
     expect(bad.status).toBe(401);
-    expect(await bad.json()).toEqual({ code: 'UNAUTHENTICATED' });
+    expectError(await bad.json(), 'UNAUTHENTICATED');
     const forged = jwt.sign({ sub: owner.id, email: 'x' }, { secret: 'wrong-secret' });
     expect((await download(forged, 'exp_X')).status).toBe(401);
 
@@ -312,7 +322,7 @@ d('account data exports (real Postgres)', () => {
     await knex('users').where('id', gone.id).update({ deleted_at: new Date() });
     const res = await create(gone.token);
     expect(res.status).toBe(401);
-    expect(await res.json()).toEqual({ code: 'UNAUTHENTICATED' });
+    expect(await res.json()).toMatchObject({ statusCode: 401, message: ['User not found'] });
   });
 
   it('answers 400 INVALID_EXPORT_REQUEST for a missing or malformed key and a non-empty or broken body', async () => {
@@ -328,9 +338,11 @@ d('account data exports (real Postgres)', () => {
     ];
     for (const res of await Promise.all(cases)) {
       expect(res.status).toBe(400);
-      expect(await res.json()).toEqual({ code: 'INVALID_EXPORT_REQUEST' });
+      // Unreadable JSON is answered by the app-wide parser with its own message, same shape.
+      expect(await res.json()).toMatchObject({ statusCode: 400, message: [expect.any(String)], correlationId: expect.any(String) });
     }
     expect(await knex('data_exports').where('user_id', owner.id).count('* as n').first()).toEqual({ n: '0' });
+    expectError(await (await create(owner.token, { key: null })).json(), 'INVALID_EXPORT_REQUEST');
 
     // An empty body is accepted as {}.
     const empty = await fetch(`${base}${PATH}`, { method: 'POST', headers: { ...auth(owner.token), 'Idempotency-Key': randomUUID() } });
@@ -342,7 +354,7 @@ d('account data exports (real Postgres)', () => {
     for (let i = 0; i < 5; i++) expect((await create(owner.token, i === 0 ? { key } : {})).status).toBe(202);
     const limited = await create(owner.token);
     expect(limited.status).toBe(429);
-    expect(await limited.json()).toEqual({ code: 'EXPORT_RATE_LIMITED' });
+    expectError(await limited.json(), 'EXPORT_RATE_LIMITED');
     const retry = Number(limited.headers.get('retry-after'));
     expect(retry).toBeGreaterThan(86_000);
     expect(retry).toBeLessThanOrEqual(86_400);
@@ -355,18 +367,17 @@ d('account data exports (real Postgres)', () => {
   it('answers CORS for allowed origins on preflight, success and error responses', async () => {
     const pre = await fetch(`${base}${PATH}/exp_X/download`, {
       method: 'OPTIONS',
-      headers: { Origin: WEB, 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'authorization' },
+      headers: { Origin: WEB, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type,idempotency-key' },
     });
     expect(pre.status).toBe(204);
     expect(pre.headers.get('access-control-allow-origin')).toBe(WEB);
-    expect(pre.headers.get('access-control-allow-methods')).toBe('GET, POST, OPTIONS');
-    expect(pre.headers.get('access-control-allow-headers')).toBe('Authorization, Content-Type, Idempotency-Key');
-    expect(pre.headers.get('vary')).toContain('Origin');
+    expect(pre.headers.get('access-control-allow-methods')).toEqual(expect.stringContaining('POST'));
+    expect(pre.headers.get('access-control-allow-headers')).toBe('authorization,content-type,idempotency-key');
 
     const ok = await create(owner.token, { headers: { Origin: WEB } });
     expect(ok.status).toBe(202);
     expect(ok.headers.get('access-control-allow-origin')).toBe(WEB);
-    const job = await ok.json();
+    const job = await data(ok);
     await worker.drain();
     const dl = await fetch(`${base}${PATH}/${job.id}/download`, { headers: { ...auth(owner.token), Origin: WEB } });
     expect(dl.headers.get('access-control-allow-origin')).toBe(WEB);
@@ -379,10 +390,8 @@ d('account data exports (real Postgres)', () => {
     ]) {
       expect([401, 404, 400]).toContain(res.status);
       expect(res.headers.get('access-control-allow-origin')).toBe(WEB);
-      expect(res.headers.get('cache-control')).toBe('no-store');
     }
-
-    const evil = await fetch(`${base}${PATH}`, { method: 'OPTIONS', headers: { Origin: 'https://evil.test', 'Access-Control-Request-Method': 'POST' } });
-    expect(evil.headers.get('access-control-allow-origin')).toBeNull();
+    const limitedCors = await fetch(`${base}${PATH}`, { method: 'OPTIONS', headers: { Origin: 'https://evil.test', 'Access-Control-Request-Method': 'POST' } });
+    expect(limitedCors.headers.get('access-control-allow-origin')).toBeNull();
   });
 });

@@ -1,4 +1,6 @@
+import { HttpException } from '@nestjs/common';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
+import { sendErrorResponse } from '@/common/utils/error-response.util';
 import { CONTACT_BODY_LIMIT_BYTES, ContactFieldErrors } from './contact.validation';
 
 export type ContactErrorCode =
@@ -11,26 +13,41 @@ export type ContactErrorCode =
   | 'CONTACT_UNAVAILABLE'
   | 'CONTACT_ORIGIN_NOT_ALLOWED';
 
-/** An error the contact endpoint returns in its own documented shape. */
-export class ContactHttpError extends Error {
+const CONTACT_ERROR_MESSAGES: Record<ContactErrorCode, string> = {
+  INVALID_CONTACT_REQUEST: 'Send a JSON object with a UUID v4 Idempotency-Key header.',
+  CONTACT_REQUEST_TOO_LARGE: 'Request body is too large.',
+  UNSUPPORTED_CONTENT_TYPE: 'Content-Type must be application/json.',
+  INVALID_CONTACT_FIELDS: 'Check the highlighted fields.',
+  CONTACT_IDEMPOTENCY_CONFLICT: 'This Idempotency-Key was already used for a different message.',
+  CONTACT_RATE_LIMITED: 'Too many messages. Please try again later.',
+  CONTACT_UNAVAILABLE: 'The contact form is temporarily unavailable. Please try again later.',
+  CONTACT_ORIGIN_NOT_ALLOWED: 'Origin not allowed.',
+};
+
+/**
+ * A contact endpoint failure. A standard HttpException, so the app-wide filter
+ * answers it in the usual { statusCode, message[], correlationId } shape; field
+ * problems become the message list, like ValidationPipe errors. `code` is kept
+ * for logs and tests only.
+ */
+export class ContactHttpError extends HttpException {
   constructor(
-    readonly status: number,
+    status: number,
     readonly code: ContactErrorCode,
     readonly fieldErrors?: ContactFieldErrors,
     readonly retryAfterSeconds?: number,
   ) {
-    super(code);
+    const fields = fieldErrors ? Object.values(fieldErrors) : [];
+    super({ statusCode: status, message: fields.length ? fields : [CONTACT_ERROR_MESSAGES[code]] }, status);
     this.name = 'ContactHttpError';
   }
 }
 
+/** Answers from the intake middleware, before Nest's filters run, in the same shape. */
 export function sendContactError(res: Response, err: ContactHttpError): void {
   if (res.headersSent) return;
   res.setHeader('Cache-Control', 'no-store');
-  if (err.retryAfterSeconds !== undefined) res.setHeader('Retry-After', String(Math.max(1, Math.ceil(err.retryAfterSeconds))));
-  const body: { code: string; fieldErrors?: ContactFieldErrors } = { code: err.code };
-  if (err.fieldErrors && Object.keys(err.fieldErrors).length) body.fieldErrors = err.fieldErrors;
-  res.status(err.status).json(body);
+  sendErrorResponse(res, err.getStatus(), (err.getResponse() as { message: string[] }).message, err.retryAfterSeconds);
 }
 
 export interface ContactIntakeOptions {

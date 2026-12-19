@@ -6,8 +6,8 @@ account (web Settings, mobile Privacy & Data). Module: `src/modules/account-expo
 ## Endpoints
 
 All three need `Authorization: Bearer <access token>`. The account always comes
-from the token; nothing in the path or body names an account. Every response,
-success or error, carries `Cache-Control: no-store`.
+from the token; nothing in the path or body names an account. Successful
+responses carry `Cache-Control: no-store`.
 
 | Method and path | Success | Behaviour |
 | --- | --- | --- |
@@ -15,26 +15,34 @@ success or error, carries `Cache-Control: no-store`.
 | `GET /api/v1/account/data-exports/{id}` | `200` | The export's status. |
 | `GET /api/v1/account/data-exports/{id}/download` | `200` | The archive: `Content-Type: application/zip`, `Content-Disposition: attachment; filename="cognix-account-data.zip"`. |
 
-POST and status responses:
+Responses use the app-wide envelope. POST (`202`) and status (`200`):
 
 ```json
-{ "id": "exp_01JXY3P94H3B5N0D4ZDG2P2F21", "status": "queued", "createdAt": "2026-12-18T08:00:00.000Z", "expiresAt": null }
+{
+  "status": "success",
+  "data": { "id": "exp_01JXY3P94H3B5N0D4ZDG2P2F21", "status": "queued", "createdAt": "2026-12-18T08:00:00.000Z", "expiresAt": null }
+}
 ```
 
-`status` is `queued`, `processing`, `ready`, `failed` or `expired`. `expiresAt`
-is set once an archive exists (and stays set after it expires), otherwise `null`.
+`data.status` is `queued`, `processing`, `ready`, `failed` or `expired`.
+`data.expiresAt` is set once an archive exists (and stays set after it
+expires), otherwise `null`. The download returns the ZIP itself, not JSON.
 
-Errors are `{ "code": "..." }`:
+Errors use the global exception filter's shape:
 
-| Status | Code | When |
+```json
+{ "statusCode": 404, "message": ["Data export not found."], "correlationId": "..." }
+```
+
+| Status | Message | When |
 | --- | --- | --- |
-| 400 | `INVALID_EXPORT_REQUEST` | Missing or non-v4 `Idempotency-Key`, a body other than `{}`, unreadable JSON, a non-JSON content type, or a body over 1 KB |
-| 401 | `UNAUTHENTICATED` | Missing, invalid or expired token, or a deleted account |
-| 404 | `EXPORT_NOT_FOUND` | Unknown id, or an id that belongs to another account |
-| 409 | `EXPORT_NOT_READY` | Download of a `queued`, `processing` or `failed` export |
-| 410 | `EXPORT_EXPIRED` | Download of an expired archive |
-| 429 | `EXPORT_RATE_LIMITED` | Over the per-account limit; `Retry-After` gives seconds |
-| 503 | `EXPORT_UNAVAILABLE` | Storage or unexpected failure |
+| 400 | Send an empty JSON object with a UUID v4 Idempotency-Key header. | Missing or non-v4 `Idempotency-Key`, a body other than `{}`, or a non-JSON content type (unreadable JSON gets the parser's message) |
+| 401 | Invalid or expired token / User not found | Missing, invalid or expired token, or a deleted account |
+| 404 | Data export not found. | Unknown id, or an id that belongs to another account |
+| 409 | This data export is not ready to download. | Download of a `queued`, `processing` or `failed` export |
+| 410 | This data export has expired. Request a new one. | Download of an expired archive |
+| 429 | Too many data export requests. Please try again later. | Over the per-account limit; `Retry-After` gives seconds |
+| 503 | Data export is temporarily unavailable. Please try again later. | Storage failure |
 
 ## Behaviour
 
@@ -59,11 +67,8 @@ Errors are `{ "code": "..." }`:
   from the job row) and only ever read joined to the owner's job.
 - **Logs.** Only export ids, attempt counts, sizes and short error codes are
   logged. No exported content, email address or error message text.
-- **CORS.** For the configured web origins (`FRONTEND_URL`, its www variant,
-  local dev and `CORS_EXTRA_ORIGINS`): methods `GET, POST, OPTIONS`, request
-  headers `Authorization, Content-Type, Idempotency-Key`, credentials allowed,
-  and `Retry-After, Content-Disposition` exposed. The headers are set on every
-  response from these routes, errors included.
+- **CORS.** The app-wide CORS settings apply (the configured web origins with
+  credentials). `Retry-After` and `Content-Disposition` are exposed to browsers.
 
 ## Archive contents (format version 1)
 
@@ -119,7 +124,7 @@ file changes shape.
 `npx jest src/modules/account-export` runs the ZIP writer tests. With a local
 Postgres (`TIMING_IT_DB_PORT=5432`, database `cognix_test`, password `x`), the
 integration spec also covers: request, status and download of a ZIP checked
-against the table above; eight concurrent requests with one key giving one job
+against the table above, with the standard envelope and error shape; eight concurrent requests with one key giving one job
 and one archive; a generation that fails three times then a fresh request that
 succeeds; 404 for another account's status and download; 410 and archive
 deletion after expiry; 401, 400 and 429 shapes; and CORS on preflight, success
