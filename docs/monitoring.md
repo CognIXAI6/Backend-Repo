@@ -6,7 +6,7 @@ Three layers, so a problem reaches a person before users report it.
 | --- | --- | --- | --- |
 | Errors | Sentry (`SENTRY_DSN`) | Crashes, 5xx responses, voice gateway errors, error_logs entries at `error`/`critical` | Email (free plan) or Slack (Team plan) |
 | Uptime | Better Stack | `/api/v1/health/ready`, web home page, SpeechBrain `/health`, the ops heartbeat | Slack and email (free), phone and SMS (Responder licence) |
-| Business signals | Ops monitor in the API (`src/modules/ops-monitor`) | AI reply failures and stuck jobs, summary failures and overdue summaries, sign-in email failures, failed payments, rejected Stripe webhooks, critical errors | Slack (`ALERT_SLACK_WEBHOOK_URL`), else the admin alert email; also a Sentry event per signal |
+| Business signals | Ops monitor in the API (`src/modules/ops-monitor`) | AI reply failures and stuck jobs, summary failures and overdue summaries, sign-in email failures, failed payments, rejected Stripe webhooks, critical errors, Contact Us messages not delivered | Slack (`ALERT_SLACK_WEBHOOK_URL`), else the admin alert email; also a Sentry event per signal |
 
 ## Ops monitor
 

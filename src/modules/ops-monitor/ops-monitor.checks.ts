@@ -30,6 +30,8 @@ export interface OpsThresholds {
   otpEmailFailures: number;
   paymentFailures: number;
   webhookSignatureFailures: number;
+  contactDeliveryFailed: number;
+  contactDeliveryOverdueMinutes: number;
 }
 
 function intEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -50,6 +52,8 @@ export function opsThresholdsFromEnv(env: NodeJS.ProcessEnv = process.env): OpsT
     otpEmailFailures: intEnv(env, 'OPS_OTP_EMAIL_FAILURES', 3),
     paymentFailures: intEnv(env, 'OPS_PAYMENT_FAILURES', 1),
     webhookSignatureFailures: intEnv(env, 'OPS_WEBHOOK_SIGNATURE_FAILURES', 1),
+    contactDeliveryFailed: intEnv(env, 'OPS_CONTACT_DELIVERY_FAILED', 1),
+    contactDeliveryOverdueMinutes: intEnv(env, 'OPS_CONTACT_DELIVERY_OVERDUE_MINUTES', 30),
   };
 }
 
@@ -83,6 +87,8 @@ export async function collectOpsSignals(db: Knex | Knex.Transaction, t: OpsThres
     otpEmail,
     paymentFailed,
     webhookSig,
+    contactFailed,
+    contactOverdue,
   ] = await Promise.all([
     count(db('ai_response_jobs').where('status', 'failed').andWhere('updated_at', '>=', since)),
     count(db('ai_response_jobs').where('status', 'processing').andWhere('started_at', '<', minutesAgo(t.aiJobStuckMinutes))),
@@ -99,6 +105,12 @@ export async function collectOpsSignals(db: Knex | Knex.Transaction, t: OpsThres
     errorLogCount((q) => q.where('code', 'otp_email_failed')),
     errorLogCount((q) => q.where('code', 'stripe_payment_failed')),
     errorLogCount((q) => q.where('code', 'stripe_webhook_signature_failed')),
+    count(db('contact_messages').where('delivery_status', 'failed').whereNull('resolved_at')),
+    count(
+      db('contact_messages')
+        .whereIn('delivery_status', ['pending', 'sending'])
+        .andWhere('created_at', '<', minutesAgo(t.contactDeliveryOverdueMinutes)),
+    ),
   ]);
 
   return [
@@ -181,6 +193,22 @@ export async function collectOpsSignals(db: Knex | Knex.Transaction, t: OpsThres
       value: webhookSig,
       threshold: t.webhookSignatureFailures,
       detail: `${webhookSig} Stripe webhooks failed signature checks in the last ${w}. New payments will not activate. Check STRIPE_WEBHOOK_SECRET.`,
+    },
+    {
+      key: 'contact_delivery_failed',
+      title: 'Contact Us messages not delivered',
+      severity: 'critical',
+      value: contactFailed,
+      threshold: t.contactDeliveryFailed,
+      detail: `${contactFailed} Contact Us messages failed every delivery attempt to the support inbox and are unresolved. Read them in the admin API (GET /admin/contact-messages?deliveryStatus=failed), then retry or resolve.`,
+    },
+    {
+      key: 'contact_delivery_overdue',
+      title: 'Contact Us deliveries overdue',
+      severity: 'warning',
+      value: contactOverdue,
+      threshold: 1,
+      detail: `${contactOverdue} Contact Us messages are still waiting for delivery after ${t.contactDeliveryOverdueMinutes} min. Check Resend and CONTACT_SUPPORT_EMAIL.`,
     },
   ];
 }
